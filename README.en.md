@@ -104,12 +104,14 @@ Click the settings button next to **BA Click FX** in **Desktop Effects**. Select
 
 | Tab | Controls |
 | --- | --- |
-| **Effects** | Click animations, trigger buttons, trails, always-on trails, and particles along the trail |
+| **Effects** | Click animations, trigger buttons, trail duration and width, always-on trails, and particles along the trail |
 | **Appearance** | Animation speed, effect frame rate, desktop smoothness protection, background sampling, overall size, and per-display scaling |
 | **Where to show** | Desktop-only mode, fullscreen suppression, and app exclusions |
 | **Diagnostics** | Log level, repaint-region outlines, and reports |
 
 Click animations, trails, and distance particles are enabled by default, with the left button as the only trigger. Fullscreen suppression is off by default. Each newly pressed selected button plays one click burst. Selected buttons share a trail until the last one is released. **Always show trail** works with all trigger buttons cleared. Context menus and middle-click paste continue to work.
+
+Trail duration follows the animation speed and width follows the effect size by default. You can set independent multipliers of **0.20–5.00** for duration and **0.05–5.00** for width. **1.00** uses the original duration of about 300 ms or the original width. Changes apply to the next stroke, and click and distance particles use their own settings. When a custom-width trail crosses displays, each new point uses the logical height of its display.
 
 With per-display scaling enabled, each display uses its own scale. Displays without a saved value default to `1.00`.
 
@@ -119,7 +121,7 @@ By default, particles and glow blend with the desktop in linear light using the 
 
 Enable **Skip desktop background sampling** to calculate bloom from particles alone and overlay the effect as a transparent layer. On battery, a 30 FPS effect cap and turning off always-on trails can further reduce rendering work.
 
-**Prioritize desktop smoothness** is enabled by default. When the GPU is busy or a frame deadline is tight, the effect can lower its update rate, briefly reuse its last frame, or skip drawing. Turn this setting off to render the full effect at the selected update rate. Under load, this may affect video and window animations. Both settings continue to record pointer motion for the trail.
+**Prioritize desktop smoothness** is off by default. The effect renders at the selected update rate, which may affect video and window animations under load. With this option enabled, the effect can lower its update rate, briefly reuse its last frame, or skip drawing when the GPU is busy or a frame deadline is tight. Both settings continue to record pointer motion for the trail.
 
 With fullscreen suppression enabled, dragging into a fullscreen window stops emission and lets existing particles and trails fade. Leaving the window starts a new stroke at the current pointer position. To exclude an app, enable app exclusions under **Where to show** and use **Pick window…** to add it.
 

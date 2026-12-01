@@ -9,6 +9,8 @@
 
 #pragma once
 
+#include <algorithm>
+
 namespace baclickfx::defaults
 {
 
@@ -42,6 +44,8 @@ inline constexpr const char *kEnableTrail = "EnableTrail";
 
 /// 无需按住鼠标即可产生拖尾的配置键。
 inline constexpr const char *kAlwaysTrail = "AlwaysTrail";
+inline constexpr const char *kTrailDurationScale = "TrailDurationScale";
+inline constexpr const char *kTrailWidthScale = "TrailWidthScale";
 
 /// 距离发射器开关的配置键。
 inline constexpr const char *kEnableDistanceEmitter = "EnableDistanceEmitter";
@@ -87,7 +91,7 @@ inline constexpr LogLevel kLogLevelDefault = LogLevel::Off;
 inline constexpr bool kDebugDamageDefault = false;
 
 inline constexpr int kFrameRateLimitDefault = 0;
-inline constexpr bool kProtectDesktopDefault = true;
+inline constexpr bool kProtectDesktopDefault = false;
 inline constexpr bool kSkipBackgroundDefault = false;
 
 // When both options were saved, linear blending took precedence.
@@ -135,6 +139,23 @@ inline constexpr int kTriggerButtonsDefault = 1;
 
 /// 默认仅在按住所选按键时产生拖尾。
 inline constexpr bool kAlwaysTrailDefault = false;
+
+// Zero keeps the inherited animation speed or effect scale.
+inline constexpr double kTrailScaleInherit = 0.0;
+inline constexpr double kTrailDurationScaleMin = 0.2;
+inline constexpr double kTrailDurationScaleMax = 5.0;
+inline constexpr double kTrailWidthScaleMin = 0.05;
+inline constexpr double kTrailWidthScaleMax = 5.0;
+
+constexpr double normalizedTrailDurationScale(double scale)
+{
+    return scale > 0.0 ? std::clamp(scale, kTrailDurationScaleMin, kTrailDurationScaleMax) : kTrailScaleInherit;
+}
+
+constexpr double normalizedTrailWidthScale(double scale)
+{
+    return scale > 0.0 ? std::clamp(scale, kTrailWidthScaleMin, kTrailWidthScaleMax) : kTrailScaleInherit;
+}
 
 /// 默认启用距离发射器。
 inline constexpr bool kEnableDistanceEmitterDefault = true;

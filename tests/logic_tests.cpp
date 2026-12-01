@@ -42,6 +42,7 @@ private Q_SLOTS:
     void trailPointsMatchNativeSnapshots();
     void trailStreamBoundsIncludePadding();
     void trailStreamKeepsNewestPointsAtCapacity();
+    void customTrailAppearanceIsIndependent();
     void damageQuantizationGrowsOutward();
     void pointerPixelRespectsOutputSeams();
     void particleProgressMatchesPercentAge();
@@ -820,6 +821,52 @@ void LogicTests::trailStreamKeepsNewestPointsAtCapacity()
     QCOMPARE(points.size(), std::size_t(1000));
     QCOMPARE(points.front().pos, QPointF(101, 0));
     QCOMPARE(points.back().pos, QPointF(1100, 0));
+}
+
+void LogicTests::customTrailAppearanceIsIndependent()
+{
+    using namespace baclickfx;
+    namespace def = baclickfx::defaults;
+    QCOMPARE(def::normalizedTrailDurationScale(-1.0), 0.0);
+    QCOMPARE(def::normalizedTrailDurationScale(0.01), 0.2);
+    QCOMPARE(def::normalizedTrailDurationScale(8.0), 5.0);
+    QCOMPARE(def::normalizedTrailWidthScale(0.0), 0.0);
+    QCOMPARE(def::normalizedTrailWidthScale(0.01), 0.05);
+    QCOMPARE(def::normalizedTrailWidthScale(8.0), 5.0);
+
+    const auto original = buildSubsystemMap(1.0, 1.0, 1080);
+    auto scaled = buildSubsystemMap(2.0, 1.8, 1080);
+    const double inherited = trailLifetimeSeconds(scaled.trail, 2.0, 0);
+    QCOMPARE(inherited, original.trail.lifetimeSec / 2.0);
+    QCOMPARE(trailLifetimeSeconds(scaled.trail, 2.0, 1.0), original.trail.lifetimeSec);
+    QCOMPARE(trailLifetimeSeconds(scaled.trail, 2.0, 0.2), original.trail.lifetimeSec * 0.2);
+    const double extended = trailLifetimeSeconds(scaled.trail, 2.0, 5.0);
+    QCOMPARE(extended, original.trail.lifetimeSec * 5.0);
+
+    const double sampling = scaled.trail.minVertexDistancePx;
+    const double particleSize = scaled.ring4.sizePx;
+    applyTrailWidth(scaled.trail, 0, 1080);
+    QCOMPARE(scaled.trail.widthPx, original.trail.widthPx * 1.8);
+    applyTrailWidth(scaled.trail, 0.05, 1080);
+    QCOMPARE(scaled.trail.widthPx, original.trail.widthPx * 0.05);
+    applyTrailWidth(scaled.trail, 5.0, 1080);
+    QCOMPARE(scaled.trail.widthPx, original.trail.widthPx * 5.0);
+    applyTrailWidth(scaled.trail, 1.5, 1080);
+    QCOMPARE(scaled.trail.widthPx, original.trail.widthPx * 1.5);
+    QCOMPARE(scaled.trail.minVertexDistancePx, sampling);
+    QCOMPARE(scaled.ring4.sizePx, particleSize);
+    applyTrailWidth(scaled.trail, 1.5, 720);
+    QCOMPARE(scaled.trail.widthPx, original.trail.widthPx);
+
+    TrailStream stream;
+    stream.beginStroke(QPointF(0, 0));
+    stream.addSegment(QPointF(0, 0), QPointF(100, 0));
+    stream.advanceTime(0.5);
+    stream.retireExpired(extended);
+    QCOMPARE(stream.points().size(), std::size_t(2));
+    stream.advanceTime(1.01);
+    stream.retireExpired(extended);
+    QVERIFY(stream.empty());
 }
 
 void LogicTests::damageQuantizationGrowsOutward()

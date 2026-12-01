@@ -342,9 +342,10 @@ void BaClickFxEffect::loadConfig()
     m_outputScaleEnabled = group.readEntry(def::kOutputScaleEnabled,
                                            def::kOutputScaleEnabledDefault);
 
-    // Unity 已定义的视觉参数保持固定；以下配置只控制对应图层是否绘制。
     m_enableTrail = group.readEntry(def::kEnableTrail, def::kEnableTrailDefault);
     m_alwaysTrail = group.readEntry(def::kAlwaysTrail, def::kAlwaysTrailDefault);
+    setTrailAppearance(group.readEntry(def::kTrailDurationScale, def::kTrailScaleInherit),
+                       group.readEntry(def::kTrailWidthScale, def::kTrailScaleInherit));
     m_enableDistanceEmitter = m_enableTrail
         && group.readEntry(def::kEnableDistanceEmitter, def::kEnableDistanceEmitterDefault);
     m_enableClick = group.readEntry(def::kEnableClick, def::kEnableClickDefault);
@@ -553,7 +554,9 @@ QString BaClickFxEffect::debug(const QString &parameter) const
             + QStringLiteral(" effective_frame_rate_limit=%1 output_frames=\"%2\" skip_background=%3 linear_blending=%4 protect_desktop=%5")
                   .arg(animationFrameRate(effects->screenAt(baclickfx::logicalPixelAt(effects->cursorPos()))))
                   .arg(outputFrames.join(QLatin1Char(','))).arg(m_skipBackground).arg(!m_skipBackground)
-                  .arg(m_protectDesktop);
+                  .arg(m_protectDesktop)
+            + QStringLiteral(" trail_duration_scale=%1 trail_width_scale=%2")
+                  .arg(m_trailAppearance.durationScale).arg(m_trailAppearance.widthScale);
     }
     return status;
 }
@@ -605,6 +608,8 @@ void BaClickFxEffect::applyPreview(const QJsonObject &obj)
     if (obj.contains(QStringLiteral("alwaysTrail"))) {
         m_alwaysTrail = obj.value(QStringLiteral("alwaysTrail")).toBool();
     }
+    setTrailAppearance(obj.value(QStringLiteral("trailDurationScale")).toDouble(m_trailAppearance.durationScale),
+                       obj.value(QStringLiteral("trailWidthScale")).toDouble(m_trailAppearance.widthScale));
     if (obj.contains(QStringLiteral("enableDistanceEmitter"))) {
         m_enableDistanceEmitter = m_enableTrail
             && obj.value(QStringLiteral("enableDistanceEmitter")).toBool();
@@ -654,6 +659,22 @@ void BaClickFxEffect::setProtectDesktop(bool enabled)
     m_frameRepaintTimer.stop();
     if (needsAnimationFrame()) {
         requestInputRepaint(cursor);
+    }
+}
+
+void BaClickFxEffect::setTrailAppearance(double durationScale, double widthScale)
+{
+    const TrailAppearance appearance{
+        baclickfx::defaults::normalizedTrailDurationScale(durationScale),
+        baclickfx::defaults::normalizedTrailWidthScale(widthScale),
+    };
+    if (appearance == m_trailAppearance) {
+        return;
+    }
+    m_trailAppearance = appearance;
+    // 自动拖尾的下一次移动开始新笔划，已有点继续按其原寿命淡出。
+    if (m_autoTrailSession) {
+        endDrag();
     }
 }
 
@@ -778,10 +799,8 @@ void BaClickFxEffect::advance(double dt)
 
 void BaClickFxEffect::retireTrails()
 {
-    // 每次按下保存独立参数，使跨屏后的新拖动不改变已有拖尾寿命。
     for (TrailSession &session : m_trails) {
-        session.stream.retireExpired(
-            baclickfx::clamp(session.trailParams.lifetimeSec / session.timeScale, 0.001, 60.0));
+        session.stream.retireExpired(session.lifetimeSeconds);
     }
     std::erase_if(m_trails, [](const TrailSession &session) {
         return !session.active && session.stream.empty() && session.motion.empty();
@@ -931,6 +950,13 @@ void BaClickFxEffect::startDrag(const QPointF &pos, bool awaitFirstSample)
     session.timeScale = m_timeScale;
     session.trailParams = m_subsystems.trail;
     session.ring4Params = m_subsystems.ring4;
+    session.appearance = m_trailAppearance;
+    session.lifetimeSeconds = baclickfx::trailLifetimeSeconds(
+        session.trailParams, session.timeScale, session.appearance.durationScale);
+    if (session.appearance.widthScale > 0.0) {
+        baclickfx::applyTrailWidth(session.trailParams, session.appearance.widthScale,
+                                  outputSizeForPos(pos).height());
+    }
     session.emitter = ParticleEmitterState(m_rng.nextSeed());
     session.active = true;
     session.firstSamplePending = awaitFirstSample;
@@ -947,12 +973,19 @@ void BaClickFxEffect::updateDrag(const QPointF &pos, double elapsed, LogicalOutp
         ? &m_trails.back()
         : nullptr;
     const bool firstSample = session && session->firstSamplePending;
-    const bool refreshProjection = session && m_outputScaleEnabled && session->output != output;
+    const bool refreshProjection = session && session->output != output
+        && (m_outputScaleEnabled || session->appearance.widthScale > 0.0);
     if (firstSample || refreshProjection) {
-        refreshSubsystems(pos);
         session->output = output;
-        session->trailParams = m_subsystems.trail;
-        session->ring4Params = m_subsystems.ring4;
+        if (firstSample || m_outputScaleEnabled) {
+            refreshSubsystems(pos);
+            session->trailParams = m_subsystems.trail;
+            session->ring4Params = m_subsystems.ring4;
+        }
+        if (session->appearance.widthScale > 0.0) {
+            baclickfx::applyTrailWidth(session->trailParams, session->appearance.widthScale,
+                                      outputSizeForPos(pos).height());
+        }
         if (refreshProjection && output && logsVerbose()) {
             qCInfo(KWIN_BA_CLICK_FX) << "event=drag_projection output=" << output->name()
                                     << "world_unit=" << session->trailParams.worldUnitPx;
@@ -1076,12 +1109,15 @@ void BaClickFxEffect::flushTrailMotion(double elapsed)
             session.stream.beginStroke(session.startPosition, unit, age(session.motion.front()));
         }
         for (const auto &motion : session.motion) {
-            if (m_outputScaleEnabled) {
+            if (m_outputScaleEnabled || session.appearance.widthScale > 0.0) {
                 auto *current = effects->screenAt(baclickfx::logicalPixelAt(motion.position));
                 if (current != output) {
                     const auto size = outputSizeForPos(motion.position);
-                    const auto trail = baclickfx::buildSubsystemMap(session.timeScale,
-                        outputScaleForPos(motion.position), size.height(), size.width()).trail;
+                    auto trail = m_outputScaleEnabled
+                        ? baclickfx::buildSubsystemMap(session.timeScale, outputScaleForPos(motion.position),
+                                                      size.height(), size.width()).trail
+                        : session.trailParams;
+                    baclickfx::applyTrailWidth(trail, session.appearance.widthScale, size.height());
                     unit = trail.worldUnitPx;
                     minStep = trail.minVertexDistancePx;
                     output = current;
@@ -2101,7 +2137,8 @@ void BaClickFxEffect::slotMouseChanged(const QPointF &pos, const QPointF &oldPos
         if (suppressed) {
             return;
         }
-        if (m_alwaysTrail && trailEnabled() && m_dragging) {
+        if (m_alwaysTrail && trailEnabled() && m_dragging && !m_trails.empty()
+            && m_trails.back().appearance == m_trailAppearance) {
             // 全部触发键释放后继续复用同一会话，切回自动拖尾模式。静止期间保留会话，
             // 下一次移动继续同一笔划，不产生断点或新的 TrailSession。
             m_autoTrailSession = true;

@@ -106,8 +106,8 @@
          <property name="title">
           <string>Trail</string>
          </property>
-         <layout class="QFormLayout" name="trailFormLayout">
-          <item row="0" column="0" colspan="2">
+         <layout class="QGridLayout" name="trailGridLayout" columnstretch="0,1,0">
+          <item row="0" column="0" colspan="3">
            <widget class="QCheckBox" name="enableTrailCheckBox">
             <property name="text">
              <string>Enable trail</string>
@@ -120,7 +120,7 @@
             </property>
            </widget>
           </item>
-          <item row="1" column="0" colspan="2">
+          <item row="1" column="0" colspan="3">
            <widget class="QCheckBox" name="alwaysTrailCheckBox">
             <property name="text">
              <string>Always show trail</string>
@@ -130,7 +130,7 @@
             </property>
            </widget>
           </item>
-          <item row="2" column="0" colspan="2">
+          <item row="2" column="0" colspan="3">
            <widget class="QCheckBox" name="enableDistanceEmitterCheckBox">
             <property name="text">
              <string>Enable distance particles</string>
@@ -140,6 +140,63 @@
             </property>
             <property name="toolTip">
              <string>Emit triangles by traveled distance</string>
+            </property>
+           </widget>
+          </item>
+          <item row="3" column="0">
+           <widget class="QCheckBox" name="customTrailDurationCheckBox">
+            <property name="text">
+             <string>Custom trail duration</string>
+            </property>
+            <property name="toolTip">
+             <string>Set trail duration as a multiplier of the original 300 ms. When unchecked, duration follows the animation speed.</string>
+            </property>
+           </widget>
+          </item>
+          <item row="3" column="1">
+           <widget class="QSlider" name="trailDurationSlider">
+            <property name="accessibleName">
+             <string>Trail duration multiplier</string>
+            </property>
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+           </widget>
+          </item>
+          <item row="3" column="2">
+           <widget class="QLabel" name="trailDurationValueLabel">
+            <property name="alignment">
+             <set>Qt::AlignRight|Qt::AlignVCenter</set>
+            </property>
+           </widget>
+          </item>
+          <item row="4" column="0">
+           <widget class="QCheckBox" name="customTrailWidthCheckBox">
+            <property name="text">
+             <string>Custom trail width</string>
+            </property>
+            <property name="toolTip">
+             <string>Set trail width as a multiplier of the original width. When unchecked, width follows the effect size.</string>
+            </property>
+           </widget>
+          </item>
+          <item row="4" column="1">
+           <widget class="QSlider" name="trailWidthSlider">
+            <property name="accessibleName">
+             <string>Trail width multiplier</string>
+            </property>
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+            <property name="pageStep">
+             <number>25</number>
+            </property>
+           </widget>
+          </item>
+          <item row="4" column="2">
+           <widget class="QLabel" name="trailWidthValueLabel">
+            <property name="alignment">
+             <set>Qt::AlignRight|Qt::AlignVCenter</set>
             </property>
            </widget>
           </item>
@@ -330,7 +387,6 @@
                <widget class="QCheckBox" name="protectDesktopCheckBox">
                 <property name="text"><string>Prioritize desktop smoothness</string></property>
                 <property name="toolTip"><string>May lower the effect frame rate, skip frames or briefly reuse the last frame to keep the desktop responsive.</string></property>
-                <property name="checked"><bool>true</bool></property>
                </widget>
               </item>
               <item row="4" column="0" colspan="2">

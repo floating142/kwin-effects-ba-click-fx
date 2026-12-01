@@ -45,6 +45,24 @@ msgstr "启用沿途小三角"
 msgid "Emit triangles by traveled distance"
 msgstr "拖动时按累计路程连发小三角"
 
+msgid "Custom trail duration"
+msgstr "自定义拖尾持续时间"
+
+msgid "Set trail duration as a multiplier of the original 300 ms. When unchecked, duration follows the animation speed."
+msgstr "以原版 300 毫秒为基准调整拖尾时长。取消勾选后，时长随动画速度调整。"
+
+msgid "Trail duration multiplier"
+msgstr "拖尾持续时间倍率"
+
+msgid "Custom trail width"
+msgstr "自定义拖尾宽度"
+
+msgid "Set trail width as a multiplier of the original width. When unchecked, width follows the effect size."
+msgstr "以原版宽度为基准调整拖尾宽度。取消勾选后，宽度随特效尺寸调整。"
+
+msgid "Trail width multiplier"
+msgstr "拖尾宽度倍率"
+
 msgid "Log level:"
 msgstr "日志级别："
 

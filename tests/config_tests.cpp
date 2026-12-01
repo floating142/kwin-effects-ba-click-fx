@@ -16,6 +16,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLabel>
 #include <QScreen>
 #include <QSlider>
 #include <QSpinBox>
@@ -67,6 +68,7 @@ private Q_SLOTS:
     void installedTranslations();
     void triggerButtonsSavePreviewCancelAndDefaults();
     void frameRatePresetsAndCustomPersist();
+    void trailAppearanceSavesPreviewsAndRestores();
     void newDisplayKeepsDefaultScaleWhenSavingOtherSettings();
     void delayedOutputMetadataUsesUuidWhenEditingScale();
     void screenRefreshWaitsForPendingEdits();
@@ -100,6 +102,89 @@ void ConfigTests::installedTranslations()
     const bool traditional = qEnvironmentVariable("LANGUAGE") == QStringLiteral("zh_TW");
     QCOMPARE(protection->text(), (traditional ? QStringLiteral("優先維持桌面流暢") : QStringLiteral("优先保证桌面流畅")));
     QVERIFY(protection->toolTip().startsWith(traditional ? QStringLiteral("算繪餘裕不足時") : QStringLiteral("渲染余量不足时")));
+    const auto *duration = module->widget()->findChild<QCheckBox *>(QStringLiteral("customTrailDurationCheckBox"));
+    const auto *width = module->widget()->findChild<QCheckBox *>(QStringLiteral("customTrailWidthCheckBox"));
+    QVERIFY(duration && width);
+    QCOMPARE(duration->text(), traditional ? QStringLiteral("自訂拖尾持續時間") : QStringLiteral("自定义拖尾持续时间"));
+    QCOMPARE(width->text(), traditional ? QStringLiteral("自訂拖尾寬度") : QStringLiteral("自定义拖尾宽度"));
+}
+
+void ConfigTests::trailAppearanceSavesPreviewsAndRestores()
+{
+    const KPluginMetaData metadata(QStringLiteral(BA_CLICK_FX_CONFIG_PLUGIN_PATH));
+    KConfigGroup group(KSharedConfig::openConfig(QStringLiteral("kwinrc")),
+                       QStringLiteral("Effect-ba-click-fx"));
+    group.writeEntry("TrailDurationMs", 850);
+    group.writeEntry("TrailWidthPercent", 160);
+    group.sync();
+    const auto createModule = [&] {
+        return std::unique_ptr<KCModule>(KPluginFactory::instantiatePlugin<KCModule>(metadata).plugin);
+    };
+    auto module = createModule();
+    QVERIFY(module);
+    module->load();
+    auto *trail = module->widget()->findChild<QCheckBox *>(QStringLiteral("enableTrailCheckBox"));
+    auto *customDuration = module->widget()->findChild<QCheckBox *>(QStringLiteral("customTrailDurationCheckBox"));
+    auto *customWidth = module->widget()->findChild<QCheckBox *>(QStringLiteral("customTrailWidthCheckBox"));
+    auto *duration = module->widget()->findChild<QSlider *>(QStringLiteral("trailDurationSlider"));
+    auto *width = module->widget()->findChild<QSlider *>(QStringLiteral("trailWidthSlider"));
+    const auto *durationValue = module->widget()->findChild<QLabel *>(QStringLiteral("trailDurationValueLabel"));
+    const auto *widthValue = module->widget()->findChild<QLabel *>(QStringLiteral("trailWidthValueLabel"));
+    QVERIFY(trail && customDuration && customWidth && duration && width && durationValue && widthValue);
+    QVERIFY(!customDuration->isChecked() && !customWidth->isChecked());
+    QVERIFY(!duration->isEnabled() && !width->isEnabled());
+    QCOMPARE(durationValue->text(), QStringLiteral("1.00"));
+    QCOMPARE(widthValue->text(), QStringLiteral("1.00"));
+    QCOMPARE(duration->minimum(), 20);
+    QCOMPARE(width->maximum(), 500);
+
+    customDuration->setChecked(true);
+    QVERIFY(duration->isEnabled() && !width->isEnabled());
+    QTest::keyClick(duration, Qt::Key_End);
+    QCOMPARE(duration->value(), 500);
+    QCOMPARE(durationValue->text(), QStringLiteral("5.00"));
+    duration->setValue(283);
+    QCOMPARE(durationValue->text(), QStringLiteral("2.83"));
+    const QString durationKey = QStringLiteral("trailDurationScale");
+    const QString widthKey = QStringLiteral("trailWidthScale");
+    QTRY_COMPARE(m_effects.lastPreview.value(durationKey).toDouble(-1.0), 2.83);
+    QCOMPARE(m_effects.lastPreview.value(widthKey).toDouble(-1.0), 0.0);
+
+    customWidth->setChecked(true);
+    QTest::keyClick(width, Qt::Key_Home);
+    QCOMPARE(width->value(), 5);
+    QCOMPARE(widthValue->text(), QStringLiteral("0.05"));
+    QTest::keyClick(width, Qt::Key_Right);
+    QCOMPARE(widthValue->text(), QStringLiteral("0.06"));
+    width->setValue(421);
+    QCOMPARE(widthValue->text(), QStringLiteral("4.21"));
+    QTRY_COMPARE(m_effects.lastPreview.value(widthKey).toDouble(-1.0), 4.21);
+    trail->setChecked(false);
+    QVERIFY(!customDuration->isEnabled() && !customWidth->isEnabled());
+    QVERIFY(!duration->isEnabled() && !width->isEnabled());
+    trail->setChecked(true);
+    QVERIFY(duration->isEnabled() && width->isEnabled());
+    module->save();
+    QCOMPARE(group.readEntry("TrailDurationScale", 0.0), 2.83);
+    QCOMPARE(group.readEntry("TrailWidthScale", 0.0), 4.21);
+
+    module.reset();
+    module = createModule();
+    QVERIFY(module);
+    module->load();
+    duration = module->widget()->findChild<QSlider *>(QStringLiteral("trailDurationSlider"));
+    width = module->widget()->findChild<QSlider *>(QStringLiteral("trailWidthSlider"));
+    QVERIFY(duration && width);
+    QVERIFY(duration->isEnabled() && width->isEnabled());
+    QCOMPARE(duration->value(), 283);
+    QCOMPARE(width->value(), 421);
+    module->defaults();
+    QVERIFY(!duration->isEnabled() && !width->isEnabled());
+    QTRY_COMPARE(m_effects.lastPreview.value(durationKey).toDouble(-1.0), 0.0);
+    QCOMPARE(m_effects.lastPreview.value(widthKey).toDouble(-1.0), 0.0);
+    module.reset();
+    QTRY_COMPARE(m_effects.lastPreview.value(durationKey).toDouble(-1.0), 2.83);
+    QCOMPARE(m_effects.lastPreview.value(widthKey).toDouble(-1.0), 4.21);
 }
 
 void ConfigTests::frameRatePresetsAndCustomPersist()
@@ -107,6 +192,8 @@ void ConfigTests::frameRatePresetsAndCustomPersist()
     const KPluginMetaData metadata(QStringLiteral(BA_CLICK_FX_CONFIG_PLUGIN_PATH));
     KConfigGroup group(KSharedConfig::openConfig(QStringLiteral("kwinrc")),
                              QStringLiteral("Effect-ba-click-fx"));
+    group.deleteEntry("ProtectDesktop");
+    group.sync();
     const auto createModule = [&] {
         return std::unique_ptr<KCModule>(KPluginFactory::instantiatePlugin<KCModule>(metadata).plugin);
     };
@@ -118,7 +205,7 @@ void ConfigTests::frameRatePresetsAndCustomPersist()
     auto *background = module->widget()->findChild<QCheckBox *>(QStringLiteral("skipBackgroundCheckBox"));
     auto *protection = module->widget()->findChild<QCheckBox *>(QStringLiteral("protectDesktopCheckBox"));
     QVERIFY(preset && custom && background && protection);
-    QVERIFY(protection->isChecked());
+    QVERIFY(!protection->isChecked());
     QVERIFY(!background->isChecked());
     QVERIFY(background->isEnabled());
     QVERIFY(!module->widget()->findChild<QCheckBox *>(QStringLiteral("linearBlendingCheckBox")));
@@ -133,14 +220,14 @@ void ConfigTests::frameRatePresetsAndCustomPersist()
     QVERIFY(!custom->isHidden());
     custom->setValue(90);
     background->setChecked(true);
-    protection->setChecked(false);
+    protection->setChecked(true);
     QTRY_COMPARE(m_effects.lastPreview.value(QStringLiteral("frameRateLimit")).toInt(-1), 90);
     QTRY_VERIFY(m_effects.lastPreview.value(QStringLiteral("skipBackground")).toBool());
-    QTRY_VERIFY(!m_effects.lastPreview.value(QStringLiteral("protectDesktop")).toBool(true));
+    QTRY_VERIFY(m_effects.lastPreview.value(QStringLiteral("protectDesktop")).toBool());
     module->save();
     QCOMPARE(group.readEntry("FrameRateLimit", -1), 90);
     QVERIFY(group.readEntry("SkipBackground", false));
-    QVERIFY(!group.readEntry("ProtectDesktop", true));
+    QVERIFY(group.readEntry("ProtectDesktop", false));
     module.reset();
 
     module = createModule();
@@ -151,21 +238,21 @@ void ConfigTests::frameRatePresetsAndCustomPersist()
     background = module->widget()->findChild<QCheckBox *>(QStringLiteral("skipBackgroundCheckBox"));
     protection = module->widget()->findChild<QCheckBox *>(QStringLiteral("protectDesktopCheckBox"));
     QVERIFY(background && background->isChecked());
-    QVERIFY(protection && !protection->isChecked());
+    QVERIFY(protection && protection->isChecked());
     QCOMPARE(preset->currentData().toInt(), -1);
     QCOMPARE(custom->value(), 90);
     module->defaults();
     QCOMPARE(preset->currentData().toInt(), 0);
     QVERIFY(!background->isChecked());
     QVERIFY(background->isEnabled());
-    QVERIFY(protection->isChecked());
+    QVERIFY(!protection->isChecked());
     QTRY_COMPARE(m_effects.lastPreview.value(QStringLiteral("frameRateLimit")).toInt(-1), 0);
     QTRY_VERIFY(!m_effects.lastPreview.value(QStringLiteral("skipBackground")).toBool());
-    QTRY_VERIFY(m_effects.lastPreview.value(QStringLiteral("protectDesktop")).toBool());
+    QTRY_VERIFY(!m_effects.lastPreview.value(QStringLiteral("protectDesktop")).toBool(true));
     module.reset();
     QTRY_COMPARE(m_effects.lastPreview.value(QStringLiteral("frameRateLimit")).toInt(-1), 90);
     QTRY_VERIFY(m_effects.lastPreview.value(QStringLiteral("skipBackground")).toBool());
-    QTRY_VERIFY(!m_effects.lastPreview.value(QStringLiteral("protectDesktop")).toBool(true));
+    QTRY_VERIFY(m_effects.lastPreview.value(QStringLiteral("protectDesktop")).toBool());
 
     // Older configs could save both options. Keep the previously active mode
     // and retire the obsolete entry when the new settings are applied.

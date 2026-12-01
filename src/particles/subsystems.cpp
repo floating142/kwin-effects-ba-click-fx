@@ -64,6 +64,12 @@ void prepareSource(Subsystem &s)
     s.particleGradient = std::move(gradient);
 }
 
+double worldUnitForOutput(double outputHeightPx)
+{
+    const double height = outputHeightPx > 0.0 ? outputHeightPx : kReferenceHeightPx;
+    return height / (2.0 * kUnityOrthographicSize);
+}
+
 } // namespace
 
 SubsystemMap buildSubsystemMap(double timeScale, double globalScale, double outputHeightPx, double outputWidthPx)
@@ -82,7 +88,7 @@ SubsystemMap buildSubsystemMap(double timeScale, double globalScale, double outp
     // 2 * kUnityOrthographicSize 个世界单位。因此世界到屏幕的投影比例为：
     // outputHeight / (2 * orthographicSize)，再应用用户的整体尺寸缩放。
     const double height = outputHeightPx > 0.0 ? outputHeightPx : kReferenceHeightPx;
-    const double worldUnitPx = height / (2.0 * kUnityOrthographicSize) * globalScale;
+    const double worldUnitPx = worldUnitForOutput(height) * globalScale;
 
     for (Subsystem *s : {&m.ring, &m.ring3, &m.ring4, &m.meshTri, &m.trail}) {
         s->lifetimeMs = static_cast<int>(std::max(16.0, jsRound((s->lifetimeSec * 1000) / timeScale)));
@@ -96,6 +102,22 @@ SubsystemMap buildSubsystemMap(double timeScale, double globalScale, double outp
     }
 
     return m;
+}
+
+double trailLifetimeSeconds(const Subsystem &trail, double timeScale, double durationScale)
+{
+    return durationScale > 0.0 ? trail.lifetimeSec * durationScale
+                               : clamp(trail.lifetimeSec / timeScale, 0.001, 60.0);
+}
+
+void applyTrailWidth(Subsystem &trail, double widthScale, double outputHeightPx)
+{
+    if (widthScale > 0.0) {
+        // Only the ribbon's geometry uses this projection. Point spacing was
+        // calculated from the inherited projection when the subsystem was built.
+        trail.worldUnitPx = worldUnitForOutput(outputHeightPx) * widthScale;
+        trail.widthPx = trail.widthMultiplier * trail.worldUnitPx;
+    }
 }
 
 double billboardHalfSize(const Subsystem &params, float startSize, float curve, float percentAge)

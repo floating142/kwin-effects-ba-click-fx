@@ -131,6 +131,9 @@ struct SubsystemMap {
 SubsystemMap buildSubsystemMap(double timeScale, double globalScale,
                                double outputHeightPx = kReferenceHeightPx, double outputWidthPx = 1920.0);
 
+double trailLifetimeSeconds(const Subsystem &trail, double timeScale, double durationScale);
+void applyTrailWidth(Subsystem &trail, double widthScale, double outputHeightPx);
+
 /// 采用原生 billboard min/max 裁限，返回投影后的逻辑像素半尺寸。
 double billboardHalfSize(const Subsystem &params, float startSize, float curve, float percentAge);
 double billboardHalfSize(const Subsystem &params, float startSize, float curve, float percentAge,

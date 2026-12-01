@@ -42,6 +42,10 @@ private:
     void setTriggerButtons(int buttons);
     int selectedFrameRateLimit() const;
     void setFrameRateLimit(int fps);
+    double selectedTrailDurationScale() const;
+    double selectedTrailWidthScale() const;
+    void setTrailAppearance(double durationScale, double widthScale);
+    void updateTrailOptions();
     void updateGlobalScaleVisibility();
     void rebuildOutputScaleEditors();
     void refreshOutputMetadata();

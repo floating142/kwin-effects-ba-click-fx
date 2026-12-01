@@ -51,6 +51,24 @@ msgstr "啟用沿途粒子"
 msgid "Emit triangles by traveled distance"
 msgstr "依照拖曳距離發射三角形粒子"
 
+msgid "Custom trail duration"
+msgstr "自訂拖尾持續時間"
+
+msgid "Set trail duration as a multiplier of the original 300 ms. When unchecked, duration follows the animation speed."
+msgstr "以原版 300 毫秒為基準調整拖尾時間。取消勾選後，時間隨動畫速度調整。"
+
+msgid "Trail duration multiplier"
+msgstr "拖尾持續時間倍率"
+
+msgid "Custom trail width"
+msgstr "自訂拖尾寬度"
+
+msgid "Set trail width as a multiplier of the original width. When unchecked, width follows the effect size."
+msgstr "以原版寬度為基準調整拖尾寬度。取消勾選後，寬度隨特效尺寸調整。"
+
+msgid "Trail width multiplier"
+msgstr "拖尾寬度倍率"
+
 msgid "Show debug options"
 msgstr "顯示除錯選項"
 

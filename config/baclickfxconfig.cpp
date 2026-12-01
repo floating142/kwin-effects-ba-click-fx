@@ -47,6 +47,7 @@
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <utility>
 
 namespace def = baclickfx::defaults;
 
@@ -55,6 +56,11 @@ namespace
 // QSlider 仅保存整数，因此小数配置统一缩放 100 倍。
 constexpr int kSliderScale = 100;
 constexpr int kCustomFrameRate = -1;
+
+QString sliderScaleText(int value)
+{
+    return QString::number(value / double(kSliderScale), 'f', 2);
+}
 
 QString applicationIdentifier(const baclickfx::ExcludedApplication &application)
 {
@@ -144,6 +150,16 @@ BaClickFxEffectConfig::BaClickFxEffectConfig(QObject *parent, const KPluginMetaD
                                    int(def::kTimeScaleMax * kSliderScale));
     m_ui.globalScaleSlider->setRange(int(def::kGlobalScaleMin * kSliderScale),
                                      int(def::kGlobalScaleMax * kSliderScale));
+    m_ui.trailDurationSlider->setRange(qRound(def::kTrailDurationScaleMin * kSliderScale),
+                                      qRound(def::kTrailDurationScaleMax * kSliderScale));
+    m_ui.trailWidthSlider->setRange(qRound(def::kTrailWidthScaleMin * kSliderScale),
+                                   qRound(def::kTrailWidthScaleMax * kSliderScale));
+    m_ui.trailDurationValueLabel->setMinimumWidth(m_ui.trailDurationValueLabel->fontMetrics()
+        .horizontalAdvance(sliderScaleText(m_ui.trailDurationSlider->maximum())));
+    m_ui.trailWidthValueLabel->setMinimumWidth(m_ui.trailWidthValueLabel->fontMetrics()
+        .horizontalAdvance(sliderScaleText(m_ui.trailWidthSlider->maximum())));
+    setTrailAppearance(def::kTrailScaleInherit, def::kTrailScaleInherit);
+    updateValueLabels();
     int index = 0;
     for (int fps : {def::kFrameRateLimitDefault, 30, 60, 120, kCustomFrameRate}) {
         m_ui.frameRateLimitComboBox->setItemData(index++, fps);
@@ -222,10 +238,22 @@ BaClickFxEffectConfig::BaClickFxEffectConfig(QObject *parent, const KPluginMetaD
             this, &BaClickFxEffectConfig::markAsChanged);
     connect(m_ui.enableDistanceEmitterCheckBox, &QCheckBox::toggled,
             this, [this] { sendPreview(); });
-    connect(m_ui.enableTrailCheckBox, &QCheckBox::toggled, this, [this](bool enabled) {
-        m_ui.alwaysTrailCheckBox->setEnabled(enabled);
-        m_ui.enableDistanceEmitterCheckBox->setEnabled(enabled);
-    });
+    connect(m_ui.enableTrailCheckBox, &QCheckBox::toggled, this, &BaClickFxEffectConfig::updateTrailOptions);
+    for (const auto &[checkBox, slider] : {
+             std::pair{m_ui.customTrailDurationCheckBox, m_ui.trailDurationSlider},
+             std::pair{m_ui.customTrailWidthCheckBox, m_ui.trailWidthSlider},
+         }) {
+        connect(checkBox, &QCheckBox::toggled, this, [this] {
+            updateTrailOptions();
+            markAsChanged();
+            sendPreview();
+        });
+        connect(slider, &QSlider::valueChanged, this, [this] {
+            updateValueLabels();
+            markAsChanged();
+            sendPreview();
+        });
+    }
     connect(m_ui.logLevelComboBox, &QComboBox::currentIndexChanged,
             this, &BaClickFxEffectConfig::markAsChanged);
     connect(m_ui.debugDamageCheckBox, &QCheckBox::toggled,
@@ -669,8 +697,8 @@ void BaClickFxEffectConfig::load()
         conf.readEntry(def::kAlwaysTrail, def::kAlwaysTrailDefault));
     m_ui.enableDistanceEmitterCheckBox->setChecked(
         conf.readEntry(def::kEnableDistanceEmitter, def::kEnableDistanceEmitterDefault));
-    m_ui.alwaysTrailCheckBox->setEnabled(m_ui.enableTrailCheckBox->isChecked());
-    m_ui.enableDistanceEmitterCheckBox->setEnabled(m_ui.enableTrailCheckBox->isChecked());
+    setTrailAppearance(conf.readEntry(def::kTrailDurationScale, def::kTrailScaleInherit),
+                       conf.readEntry(def::kTrailWidthScale, def::kTrailScaleInherit));
     m_ui.logLevelComboBox->setCurrentIndex(std::clamp(
         conf.readEntry(def::kLogLevel, int(def::kLogLevelDefault)),
         int(def::LogLevel::Off), int(def::LogLevel::Verbose)));
@@ -681,6 +709,44 @@ void BaClickFxEffectConfig::load()
     // setValue() 在数值未变化时不会发出信号，因此加载后显式刷新标签。
     updateValueLabels();
     setNeedsSave(false);
+}
+
+double BaClickFxEffectConfig::selectedTrailDurationScale() const
+{
+    return m_ui.customTrailDurationCheckBox->isChecked()
+        ? m_ui.trailDurationSlider->value() / double(kSliderScale) : def::kTrailScaleInherit;
+}
+
+double BaClickFxEffectConfig::selectedTrailWidthScale() const
+{
+    return m_ui.customTrailWidthCheckBox->isChecked()
+        ? m_ui.trailWidthSlider->value() / double(kSliderScale) : def::kTrailScaleInherit;
+}
+
+void BaClickFxEffectConfig::setTrailAppearance(double durationScale, double widthScale)
+{
+    durationScale = def::normalizedTrailDurationScale(durationScale);
+    widthScale = def::normalizedTrailWidthScale(widthScale);
+    m_ui.trailDurationSlider->setValue(qRound((durationScale > 0.0 ? durationScale : 1.0) * kSliderScale));
+    m_ui.trailWidthSlider->setValue(qRound((widthScale > 0.0 ? widthScale : 1.0) * kSliderScale));
+    m_ui.customTrailDurationCheckBox->setChecked(durationScale > 0.0);
+    m_ui.customTrailWidthCheckBox->setChecked(widthScale > 0.0);
+    updateTrailOptions();
+}
+
+void BaClickFxEffectConfig::updateTrailOptions()
+{
+    const bool enabled = m_ui.enableTrailCheckBox->isChecked();
+    m_ui.alwaysTrailCheckBox->setEnabled(enabled);
+    m_ui.enableDistanceEmitterCheckBox->setEnabled(enabled);
+    m_ui.customTrailDurationCheckBox->setEnabled(enabled);
+    m_ui.customTrailWidthCheckBox->setEnabled(enabled);
+    const bool customDuration = enabled && m_ui.customTrailDurationCheckBox->isChecked();
+    const bool customWidth = enabled && m_ui.customTrailWidthCheckBox->isChecked();
+    m_ui.trailDurationSlider->setEnabled(customDuration);
+    m_ui.trailDurationValueLabel->setEnabled(customDuration);
+    m_ui.trailWidthSlider->setEnabled(customWidth);
+    m_ui.trailWidthValueLabel->setEnabled(customWidth);
 }
 
 QJsonObject BaClickFxEffectConfig::editedOutputScaleOverrides() const
@@ -727,6 +793,8 @@ void BaClickFxEffectConfig::save()
 
     conf.writeEntry(def::kEnableTrail, m_ui.enableTrailCheckBox->isChecked());
     conf.writeEntry(def::kAlwaysTrail, m_ui.alwaysTrailCheckBox->isChecked());
+    conf.writeEntry(def::kTrailDurationScale, selectedTrailDurationScale());
+    conf.writeEntry(def::kTrailWidthScale, selectedTrailWidthScale());
     conf.writeEntry(def::kEnableDistanceEmitter,
                     m_ui.enableDistanceEmitterCheckBox->isChecked());
     conf.writeEntry(def::kLogLevel, m_ui.logLevelComboBox->currentIndex());
@@ -817,6 +885,8 @@ void BaClickFxEffectConfig::dispatchPreview()
     preview.insert(QStringLiteral("outputScaleOverrides"), editedOutputScaleOverrides());
     preview.insert(QStringLiteral("enableTrail"), m_ui.enableTrailCheckBox->isChecked());
     preview.insert(QStringLiteral("alwaysTrail"), m_ui.alwaysTrailCheckBox->isChecked());
+    preview.insert(QStringLiteral("trailDurationScale"), selectedTrailDurationScale());
+    preview.insert(QStringLiteral("trailWidthScale"), selectedTrailWidthScale());
     preview.insert(QStringLiteral("enableDistanceEmitter"),
                    m_ui.enableDistanceEmitterCheckBox->isChecked());
     // 先构造完整 QString，再作为 DBus 参数发送，避免 Qt 模板重载解析歧义。
@@ -853,6 +923,10 @@ void BaClickFxEffectConfig::restorePersistedPreview()
          conf.readEntry(def::kOutputScaleEnabled, def::kOutputScaleEnabledDefault)},
         {QStringLiteral("enableTrail"), conf.readEntry(def::kEnableTrail, def::kEnableTrailDefault)},
         {QStringLiteral("alwaysTrail"), conf.readEntry(def::kAlwaysTrail, def::kAlwaysTrailDefault)},
+        {QStringLiteral("trailDurationScale"),
+         conf.readEntry(def::kTrailDurationScale, def::kTrailScaleInherit)},
+        {QStringLiteral("trailWidthScale"),
+         conf.readEntry(def::kTrailWidthScale, def::kTrailScaleInherit)},
         {QStringLiteral("enableDistanceEmitter"),
                         conf.readEntry(def::kEnableDistanceEmitter,
                                        def::kEnableDistanceEmitterDefault)},
@@ -919,6 +993,7 @@ void BaClickFxEffectConfig::defaults()
     m_ui.enableTrailCheckBox->setChecked(def::kEnableTrailDefault);
     m_ui.alwaysTrailCheckBox->setChecked(def::kAlwaysTrailDefault);
     m_ui.enableDistanceEmitterCheckBox->setChecked(def::kEnableDistanceEmitterDefault);
+    setTrailAppearance(def::kTrailScaleInherit, def::kTrailScaleInherit);
     m_ui.logLevelComboBox->setCurrentIndex(int(def::kLogLevelDefault));
     m_ui.debugDamageCheckBox->setChecked(def::kDebugDamageDefault);
 
@@ -934,6 +1009,8 @@ void BaClickFxEffectConfig::updateValueLabels()
         QString::number(m_ui.timeScaleSlider->value() / double(kSliderScale), 'f', 2));
     m_ui.globalScaleValueLabel->setText(
         QString::number(m_ui.globalScaleSlider->value() / double(kSliderScale), 'f', 2));
+    m_ui.trailDurationValueLabel->setText(sliderScaleText(m_ui.trailDurationSlider->value()));
+    m_ui.trailWidthValueLabel->setText(sliderScaleText(m_ui.trailWidthSlider->value()));
 }
 
 #include "baclickfxconfig.moc"

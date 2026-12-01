@@ -82,6 +82,7 @@ private:
     void setTriggerButtons(int buttons);
     void setFrameRateLimit(int fps);
     void setProtectDesktop(bool enabled);
+    void setTrailAppearance(double durationScale, double widthScale);
     void setSkipBackground(bool skip);
     int animationFrameRate(const LogicalOutput *screen) const;
     void requestInputRepaint(const QPointF &position);
@@ -207,12 +208,21 @@ private:
         QPointF position;
         std::chrono::steady_clock::time_point timestamp;
     };
+    struct TrailAppearance {
+        double durationScale = baclickfx::defaults::kTrailScaleInherit;
+        double widthScale = baclickfx::defaults::kTrailScaleInherit;
+
+        bool operator==(const TrailAppearance &) const = default;
+    };
+    TrailAppearance m_trailAppearance;
     struct TrailSession {
         TrailStream stream;
         QPointF startPosition;
         std::deque<TrailMotion> motion;
         QPointer<LogicalOutput> output;
         double timeScale = 1.0;
+        double lifetimeSeconds = 0.0;
+        TrailAppearance appearance;
         baclickfx::Subsystem trailParams;
         baclickfx::Subsystem ring4Params;
         ParticleEmitterState emitter;
