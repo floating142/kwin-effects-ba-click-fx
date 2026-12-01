@@ -57,7 +57,9 @@ if(BA_CLICK_FX_BUILD_GPU_TESTS AND KWin_VERSION VERSION_GREATER_EQUAL "6.8.0")
             ${CMAKE_SOURCE_DIR}/src/particles/subsystems.cpp
             ${CMAKE_SOURCE_DIR}/src/render/meshprofiles.cpp
             ${CMAKE_SOURCE_DIR}/src/render/bloomutils.cpp
+            ${CMAKE_SOURCE_DIR}/src/render/damageutils.cpp
         )
+        ba_click_fx_add_shaders(ba_click_fx_gpu_tests)
         target_include_directories(ba_click_fx_gpu_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
         target_compile_definitions(ba_click_fx_gpu_tests PRIVATE
             BA_CLICK_FX_SOURCE_DIR="${CMAKE_SOURCE_DIR}"

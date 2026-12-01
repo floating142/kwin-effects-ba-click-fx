@@ -24,6 +24,7 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QDateTime>
 #include <QProcess>
 #include <QTimer>
@@ -53,6 +54,7 @@ namespace
 {
 // QSlider 仅保存整数，因此小数配置统一缩放 100 倍。
 constexpr int kSliderScale = 100;
+constexpr int kCustomFrameRate = -1;
 
 QString applicationIdentifier(const baclickfx::ExcludedApplication &application)
 {
@@ -127,7 +129,13 @@ K_PLUGIN_CLASS(BaClickFxEffectConfig)
 BaClickFxEffectConfig::BaClickFxEffectConfig(QObject *parent, const KPluginMetaData &data)
     : KCModule(parent, data)
 {
-    KLocalizedString::setApplicationDomain(QByteArrayLiteral("kwin_ba_click_fx_config"));
+    const QFileInfo plugin(data.fileName());
+    if (plugin.isAbsolute()) {
+        // Keep the loaded module and its catalog together when both user and
+        // system installations exist. The relative path also works in staging.
+        KLocalizedString::addDomainLocaleDir(QByteArrayLiteral(TRANSLATION_DOMAIN),
+            QDir::cleanPath(plugin.absoluteDir().absoluteFilePath(QStringLiteral(BA_CLICK_FX_CONFIG_LOCALE_DIR))));
+    }
     // setupUi() 负责为 KCModule 页面安装布局。
     m_ui.setupUi(widget());
 
@@ -136,6 +144,30 @@ BaClickFxEffectConfig::BaClickFxEffectConfig(QObject *parent, const KPluginMetaD
                                    int(def::kTimeScaleMax * kSliderScale));
     m_ui.globalScaleSlider->setRange(int(def::kGlobalScaleMin * kSliderScale),
                                      int(def::kGlobalScaleMax * kSliderScale));
+    int index = 0;
+    for (int fps : {def::kFrameRateLimitDefault, 30, 60, 120, kCustomFrameRate}) {
+        m_ui.frameRateLimitComboBox->setItemData(index++, fps);
+    }
+    m_ui.customFrameRateSpinBox->setRange(def::kFrameRateLimitMin, def::kFrameRateLimitMax);
+    m_ui.customFrameRateSpinBox->hide();
+    connect(m_ui.frameRateLimitComboBox, &QComboBox::currentIndexChanged, this, [this] {
+        m_ui.customFrameRateSpinBox->setVisible(
+            m_ui.frameRateLimitComboBox->currentData().toInt() == kCustomFrameRate);
+        markAsChanged();
+        sendPreview();
+    });
+    connect(m_ui.customFrameRateSpinBox, &QSpinBox::valueChanged, this, [this] {
+        if (m_ui.frameRateLimitComboBox->currentData().toInt() == kCustomFrameRate) {
+            markAsChanged();
+            sendPreview();
+        }
+    });
+    for (auto *checkBox : {m_ui.protectDesktopCheckBox, m_ui.skipBackgroundCheckBox}) {
+        connect(checkBox, &QCheckBox::toggled, this, [this] {
+            markAsChanged();
+            sendPreview();
+        });
+    }
 
     // 所有可编辑控件变化时由 KCModule 更新「应用」按钮状态。
     connect(m_ui.enableClickCheckBox, &QCheckBox::toggled,
@@ -601,6 +633,11 @@ void BaClickFxEffectConfig::load()
 
     m_ui.timeScaleSlider->setValue(
         int(conf.readEntry(def::kTimeScale, def::kTimeScaleDefault) * kSliderScale));
+    setFrameRateLimit(conf.readEntry(def::kFrameRateLimit, def::kFrameRateLimitDefault));
+    m_ui.protectDesktopCheckBox->setChecked(conf.readEntry(def::kProtectDesktop, def::kProtectDesktopDefault));
+    m_ui.skipBackgroundCheckBox->setChecked(def::migratedSkipBackground(
+        conf.readEntry(def::kSkipBackground, def::kSkipBackgroundDefault),
+        conf.readEntry(def::kLegacyLinearBlending, false)));
     m_ui.globalScaleSlider->setValue(
         int(conf.readEntry(def::kGlobalScale, def::kGlobalScaleDefault) * kSliderScale));
     {
@@ -667,6 +704,10 @@ void BaClickFxEffectConfig::save()
                             ->group(QLatin1String(def::kGroup));
 
     conf.writeEntry(def::kTimeScale, m_ui.timeScaleSlider->value() / double(kSliderScale));
+    conf.writeEntry(def::kFrameRateLimit, selectedFrameRateLimit());
+    conf.writeEntry(def::kProtectDesktop, m_ui.protectDesktopCheckBox->isChecked());
+    conf.writeEntry(def::kSkipBackground, m_ui.skipBackgroundCheckBox->isChecked());
+    conf.deleteEntry(def::kLegacyLinearBlending);
     conf.writeEntry(def::kGlobalScale, m_ui.globalScaleSlider->value() / double(kSliderScale));
     conf.writeEntry(def::kOutputScaleOverrides,
                     QJsonDocument(editedOutputScaleOverrides()).toJson(QJsonDocument::Compact));
@@ -731,6 +772,23 @@ void BaClickFxEffectConfig::setTriggerButtons(int buttons)
     m_ui.middleButtonCheckBox->setChecked(triggers.testFlag(Qt::MiddleButton));
 }
 
+int BaClickFxEffectConfig::selectedFrameRateLimit() const
+{
+    const int preset = m_ui.frameRateLimitComboBox->currentData().toInt();
+    return preset == kCustomFrameRate ? m_ui.customFrameRateSpinBox->value() : preset;
+}
+
+void BaClickFxEffectConfig::setFrameRateLimit(int fps)
+{
+    fps = def::normalizedFrameRateLimit(fps);
+    auto *combo = m_ui.frameRateLimitComboBox;
+    const int preset = combo->findData(fps);
+    if (preset < 0) {
+        m_ui.customFrameRateSpinBox->setValue(fps);
+    }
+    combo->setCurrentIndex(preset >= 0 ? preset : combo->findData(kCustomFrameRate));
+}
+
 void BaClickFxEffectConfig::dispatchPreview()
 {
     QDBusMessage message = QDBusMessage::createMethodCall(
@@ -738,6 +796,9 @@ void BaClickFxEffectConfig::dispatchPreview()
         QStringLiteral("org.kde.kwin.Effects"), QStringLiteral("debug"));
     QJsonObject preview{{QStringLiteral("timeScale"),
                                m_ui.timeScaleSlider->value() / double(kSliderScale)},
+                              {QStringLiteral("frameRateLimit"), selectedFrameRateLimit()},
+                              {QStringLiteral("protectDesktop"), m_ui.protectDesktopCheckBox->isChecked()},
+                              {QStringLiteral("skipBackground"), m_ui.skipBackgroundCheckBox->isChecked()},
                               {QStringLiteral("globalScale"),
                                m_ui.globalScaleSlider->value() / double(kSliderScale)},
                               {QStringLiteral("desktopOnly"),
@@ -772,6 +833,11 @@ void BaClickFxEffectConfig::restorePersistedPreview()
         ->group(QLatin1String(def::kGroup));
     QJsonObject preview{
         {QStringLiteral("timeScale"), conf.readEntry(def::kTimeScale, def::kTimeScaleDefault)},
+        {QStringLiteral("frameRateLimit"), conf.readEntry(def::kFrameRateLimit, def::kFrameRateLimitDefault)},
+        {QStringLiteral("protectDesktop"), conf.readEntry(def::kProtectDesktop, def::kProtectDesktopDefault)},
+        {QStringLiteral("skipBackground"), def::migratedSkipBackground(
+            conf.readEntry(def::kSkipBackground, def::kSkipBackgroundDefault),
+            conf.readEntry(def::kLegacyLinearBlending, false))},
         {QStringLiteral("globalScale"), conf.readEntry(def::kGlobalScale, def::kGlobalScaleDefault)},
         {QStringLiteral("desktopOnly"),
          conf.readEntry(def::kDesktopOnly, def::kDesktopOnlyDefault)},
@@ -820,6 +886,9 @@ void BaClickFxEffectConfig::updateGlobalScaleVisibility()
 void BaClickFxEffectConfig::defaults()
 {
     m_ui.timeScaleSlider->setValue(int(def::kTimeScaleDefault * kSliderScale));
+    setFrameRateLimit(def::kFrameRateLimitDefault);
+    m_ui.protectDesktopCheckBox->setChecked(def::kProtectDesktopDefault);
+    m_ui.skipBackgroundCheckBox->setChecked(def::kSkipBackgroundDefault);
     m_ui.globalScaleSlider->setValue(int(def::kGlobalScaleDefault * kSliderScale));
     m_ui.showOutputScaleCheckBox->setChecked(def::kOutputScaleEnabledDefault);
     updateGlobalScaleVisibility();

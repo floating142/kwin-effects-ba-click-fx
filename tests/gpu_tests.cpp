@@ -9,11 +9,13 @@
 #include <core/renderviewport.h>
 #include <opengl/eglcontext.h>
 #include <opengl/egldisplay.h>
+#include <opengl/glplatform.h>
 #include <opengl/glshadermanager.h>
 
 #include <QDir>
 #include <QFile>
 #include <QScopeGuard>
+#include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QTest>
 
@@ -33,6 +35,8 @@ private Q_SLOTS:
     void darkBackgroundRoundTrips();
     void backgroundAllocationFailureCanRetry();
     void bloomAllocationFailureCanRetry();
+    void outputAllocationIsTrackedPerFrame();
+    void particleClearTracksPreviousFootprint();
     void outputTargetsReleaseIndependently();
     void gpuResourcesFollowEglContext();
     void failedGpuContextIsReleasedOnReplacement();
@@ -40,9 +44,21 @@ private Q_SLOTS:
     void brightSourceProducesBloom();
     void movingBloomMatchesFullRepaint_data();
     void movingBloomMatchesFullRepaint();
-    void hdrToSdrClearsDesktopBloomOutsideParticleSources();
-    void wideGamutSdrDesktopBloomMatchesFullRepaint_data();
-    void wideGamutSdrDesktopBloomMatchesFullRepaint();
+    void trailBloomBoundsMatchFullSource_data();
+    void trailBloomBoundsMatchFullSource();
+    void overlayOnlyWritesDesktopDamage_data();
+    void overlayOnlyWritesDesktopDamage();
+    void compositingWithAndWithoutDesktop_data();
+    void compositingWithAndWithoutDesktop();
+    void hdrToSdrClearsPreviousGlow();
+    void wideGamutDesktopPreserved_data();
+    void wideGamutDesktopPreserved();
+    void incrementalDesktopBloomMatchesFullRepaint_data();
+    void incrementalDesktopBloomMatchesFullRepaint();
+    void transparentParticleLayerBlendsAndReuses_data();
+    void transparentParticleLayerBlendsAndReuses();
+    void linearBlendingUsesGameSdr_data();
+    void linearBlendingUsesGameSdr();
     void outputColorMatchesGameWorkingSpace_data();
     void outputColorMatchesGameWorkingSpace();
     void patternedBackgroundRoundTrips_data();
@@ -73,17 +89,28 @@ void GpuTests::initTestCase()
     }
     qInfo() << "GPU regression context:" << reinterpret_cast<const char *>(glGetString(GL_VERSION));
 
-    // 只从当前源码复制资源，避免测试误用用户安装的旧 Shader 或贴图。
+    // Stage the textures in a temporary user directory.
     QVERIFY(m_data.isValid());
     qputenv("XDG_DATA_HOME", m_data.path().toUtf8());
-    for (const QString &dir : {QStringLiteral("assets"), QStringLiteral("shader")}) {
-        const QString destination = m_data.path() + QStringLiteral("/kwin/effects/ba-click-fx/") + dir;
-        QVERIFY(QDir().mkpath(destination));
-        const QDir source(QStringLiteral(BA_CLICK_FX_SOURCE_DIR) + QLatin1Char('/') + dir);
-        for (const QString &file : source.entryList(QDir::Files)) {
-            QVERIFY(QFile::copy(source.filePath(file), destination + QLatin1Char('/') + file));
-        }
+    const QString dataRoot = m_data.path() + QStringLiteral("/kwin/effects/ba-click-fx/");
+    const QString assets = dataRoot + QStringLiteral("assets/");
+    QVERIFY(QDir().mkpath(assets));
+    const QDir source(QStringLiteral(BA_CLICK_FX_SOURCE_DIR "/assets"));
+    for (const QString &file : source.entryList(QDir::Files)) {
+        QVERIFY(QFile::copy(source.filePath(file), assets + file));
     }
+
+    // Simulate an older user installation whose composite shader always writes opaque pixels.
+    QVERIFY(QDir().mkpath(dataRoot + QStringLiteral("shader")));
+    QFile staleComposite(dataRoot + QStringLiteral("shader/composite.frag"));
+    QVERIFY(staleComposite.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    const QByteArray staleSource = QByteArrayLiteral(R"(#version 140
+        uniform sampler2D u_hdrTexture;
+        in vec2 v_texcoord;
+        out vec4 out_color;
+        void main() { out_color = vec4(texture(u_hdrTexture, v_texcoord).rgb, 1.0); }
+    )");
+    QCOMPARE(staleComposite.write(staleSource), staleSource.size());
 }
 
 void GpuTests::cleanupTestCase()
@@ -291,8 +318,8 @@ void GpuTests::darkBackgroundRoundTrips()
         QVERIFY(renderer.initialize());
         QVERIFY(renderer.prepareTargets(target, viewport));
         const Region region(220, 120, 20, 20);
-        QVERIFY(renderer.beginFrame(target, viewport, region));
-        renderer.endFrame(target, viewport, region, renderer.updateBloom(target, region));
+        QVERIFY(renderer.beginFrame(target, viewport, region, region));
+        renderer.endFrame(target, viewport, region, renderer.updateBloom(target));
     }
     // 无粒子时，暗背景穿过导入、Bloom、合成后必须不变，不能随重绘区域出现黑块。
     const auto inside = readPixel(int(30 * scale), size.height() - int(30 * scale));
@@ -329,15 +356,15 @@ void GpuTests::backgroundAllocationFailureCanRetry()
     glGenBuffers(1, &unpackBuffer);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, unpackBuffer);
     glBufferData(GL_PIXEL_UNPACK_BUFFER, 4, nullptr, GL_STREAM_DRAW);
-    const bool succeeded = renderer.beginFrame(target, viewport, region);
+    const bool succeeded = renderer.beginFrame(target, viewport, region, region);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
     glDeleteBuffers(1, &unpackBuffer);
     QVERIFY(!succeeded);
     QCOMPARE(glGetError(), GLenum(GL_INVALID_OPERATION));
     QVERIFY(renderer.diagnosticStatus().contains(QStringLiteral("bg=0x0")));
 
-    QVERIFY(renderer.beginFrame(target, viewport, region));
-    renderer.endFrame(target, viewport, region, renderer.updateBloom(target, region));
+    QVERIFY(renderer.beginFrame(target, viewport, region, region));
+    renderer.endFrame(target, viewport, region, renderer.updateBloom(target));
     QVERIFY(renderer.diagnosticStatus().contains(QStringLiteral("bg=128x96")));
     QCOMPARE(glGetError(), GLenum(GL_NO_ERROR));
 }
@@ -360,45 +387,148 @@ void GpuTests::bloomAllocationFailureCanRetry()
     const RenderViewport hdrView(rect, 1.0, hdrTarget, QPoint());
     const Region damage(0, 0, size.width(), size.height());
     const GLfloat dark[]{.04f, .05f, .06f, 1};
-    const GLfloat bright[]{.75f, .75f, .75f, 1};
+    const GLfloat backdrop[]{.40f, .42f, .44f, 1};
 
     GPURenderer renderer;
     QVERIFY(renderer.initialize());
     QVERIFY(renderer.prepareTargets(sdrTarget, sdrView));
     glClearBufferfv(GL_COLOR, 0, dark);
-    QVERIFY(renderer.beginFrame(sdrTarget, sdrView, damage));
-    const bool sdrBloom = renderer.updateBloom(sdrTarget, {});
+    QVERIFY(renderer.beginFrame(sdrTarget, sdrView, damage, {}));
+    const bool sdrBloom = renderer.updateBloom(sdrTarget);
     renderer.endFrame(sdrTarget, sdrView, damage, sdrBloom);
     QVERIFY(!sdrBloom);
     QVERIFY(std::abs(readPixel(64, 48)[0] - dark[0]) < .001f);
 
-    // HDR 背景需要辉光。用容量不足的 PBO 只让这次金字塔分配失败。
-    glClearBufferfv(GL_COLOR, 0, bright);
-    QVERIFY(renderer.beginFrame(hdrTarget, hdrView, damage));
+    // 用容量不足的 PBO 只让这次金字塔分配失败。
+    const Region source(55, 39, 18, 18);
+    glClearBufferfv(GL_COLOR, 0, backdrop);
+    QVERIFY(renderer.beginFrame(hdrTarget, hdrView, damage, source));
     GLuint unpackBuffer = 0;
     glGenBuffers(1, &unpackBuffer);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, unpackBuffer);
     glBufferData(GL_PIXEL_UNPACK_BUFFER, 4, nullptr, GL_STREAM_DRAW);
-    const bool failedBloom = renderer.updateBloom(hdrTarget, {});
+    const bool failedBloom = renderer.updateBloom(hdrTarget);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
     glDeleteBuffers(1, &unpackBuffer);
     renderer.endFrame(hdrTarget, hdrView, damage, failedBloom);
     QVERIFY(!failedBloom);
     QCOMPARE(glGetError(), GLenum(GL_INVALID_OPERATION));
-    QVERIFY(std::abs(readPixel(64, 48)[0] - bright[0]) < .001f);
+    QVERIFY(std::abs(readPixel(64, 48)[0] - backdrop[0]) < .001f);
 
     const auto repaint = [&]() {
-        glClearBufferfv(GL_COLOR, 0, bright);
-        if (!renderer.beginFrame(hdrTarget, hdrView, damage)) {
+        glClearBufferfv(GL_COLOR, 0, backdrop);
+        if (!renderer.beginFrame(hdrTarget, hdrView, damage, source)) {
             return false;
         }
-        const bool bloom = renderer.updateBloom(hdrTarget, {});
+        const GLfloat particle[]{3, 3, 3, 0};
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(55, 39, 18, 18);
+        glClearBufferfv(GL_COLOR, 0, particle);
+        glDisable(GL_SCISSOR_TEST);
+        const bool bloom = renderer.updateBloom(hdrTarget);
         renderer.endFrame(hdrTarget, hdrView, damage, bloom);
         return bloom;
     };
     QVERIFY(!repaint()); // 冷却期间仍复用场景目标。
     QTRY_VERIFY_WITH_TIMEOUT(repaint(), 2000);
-    QVERIFY(readPixel(64, 48)[0] > bright[0] + .01f);
+    const auto halo = readPixel(54, 48);
+    QVERIFY(std::abs(halo[0] - backdrop[0]) > .005f);
+    QCOMPARE(glGetError(), GLenum(GL_NO_ERROR));
+}
+
+void GpuTests::outputAllocationIsTrackedPerFrame()
+{
+    const QSize size(128, 96);
+    auto texture = baclickfx::allocateTexture(GL_RGBA16F, size);
+    QVERIFY(texture);
+    GLFramebuffer framebuffer(texture.get());
+    QVERIFY(framebuffer.valid());
+    RenderTarget target(&framebuffer, ColorDescription::sRGB);
+    const RenderViewport viewport(RectF(QPointF(), size), 1.0, target, QPoint());
+    const Region damage(0, 0, size.width(), size.height());
+    GLFramebuffer::pushFramebuffer(&framebuffer);
+    const auto pop = qScopeGuard([] { GLFramebuffer::popFramebuffer(); });
+    const GLfloat background[] = {0.2f, 0.2f, 0.2f, 1.f};
+    glClearBufferfv(GL_COLOR, 0, background);
+
+    GPURenderer renderer;
+    QVERIFY(renderer.initialize());
+    for (int frame = 0; frame < 4; ++frame) {
+        // Start with only the particle target. Enable the desktop and Bloom
+        // after the output has already rendered, to exercise both lazy allocations.
+        const bool skipBackground = frame < 2;
+        const Region bloomSource = skipBackground ? Region{} : damage;
+        QVERIFY(renderer.prepareTargets(target, viewport));
+        QVERIFY(renderer.beginFrame(target, viewport, damage, bloomSource, {}, nullptr,
+                                     false, skipBackground));
+        const bool bloom = renderer.updateBloom(target);
+        renderer.endFrame(target, viewport, damage, bloom);
+        QCOMPARE(renderer.frameAllocatedTargets(), frame == 0 || frame == 2);
+    }
+    QCOMPARE(glGetError(), GLenum(GL_NO_ERROR));
+}
+
+void GpuTests::particleClearTracksPreviousFootprint()
+{
+    const QSize size(768, 480);
+    auto texture = baclickfx::allocateTexture(GL_RGBA16F, size);
+    QVERIFY(texture);
+    GLFramebuffer framebuffer(texture.get());
+    QVERIFY(framebuffer.valid());
+    RenderTarget target(&framebuffer, ColorDescription::sRGB);
+    const RenderViewport viewport(RectF(QPointF(), size), 1.0, target, QPoint());
+    const Region output(Rect(QPoint(), size));
+    GLFramebuffer::pushFramebuffer(&framebuffer);
+    const auto pop = qScopeGuard([] { GLFramebuffer::popFramebuffer(); });
+    glViewport(0, 0, size.width(), size.height());
+    const GLfloat background[4]{};
+    glClearBufferfv(GL_COLOR, 0, background);
+    const auto drawMarker = [&](const Rect &area) {
+        const GLfloat marker[]{4.0f, 2.0f, 1.0f, 1.0f};
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(area.x(), size.height() - area.bottom(), area.width(), area.height());
+        glClearBufferfv(GL_COLOR, 0, marker);
+        glDisable(GL_SCISSOR_TEST);
+    };
+    const auto red = [&](const Rect &area) {
+        return readPixel(area.x(), size.height() - area.y() - 1)[0];
+    };
+    GPURenderer renderer;
+    QVERIFY(renderer.initialize());
+    QVERIFY(renderer.prepareTargets(target, viewport));
+    const Rect left(20, 24, 20, 16);
+    const Rect right(640, 350, 24, 20);
+    QVERIFY(renderer.beginFrame(target, viewport, output, Region(left), Region(right), nullptr, false, true));
+    QVERIFY(renderer.diagnosticStatus().contains(QStringLiteral(":clear_px=0:clear_rects=0")));
+    drawMarker(left);
+    const bool bloom = renderer.updateBloom(target);
+    drawMarker(right);
+    renderer.endFrame(target, viewport, output, bloom);
+
+    // An application repaint reuses both the pre-Bloom and post-Bloom pixels.
+    QVERIFY(renderer.beginFrame(target, viewport, output, {}, {}, nullptr, true, true));
+    QCOMPARE(red(left), 4.0f);
+    QCOMPARE(red(right), 4.0f);
+    QVERIFY(renderer.diagnosticStatus().contains(QStringLiteral(":clear_px=0:clear_rects=0")));
+    renderer.endFrame(target, viewport, output, renderer.updateBloom(target));
+
+    const Rect middleLeft(320, 190, 20, 20);
+    const Rect middleRight(345, 190, 20, 20);
+    const Region compact = Region(middleLeft).united(middleRight);
+    QVERIFY(renderer.beginFrame(target, viewport, output, compact, {}, nullptr, false, true));
+    QCOMPARE(red(left), 0.0f);
+    QCOMPARE(red(right), 0.0f);
+    QCOMPARE(red(middleLeft), 0.0f);
+    QVERIFY(renderer.diagnosticStatus().contains(QStringLiteral(":clear_px=968:clear_rects=2")));
+    drawMarker(middleLeft);
+    drawMarker(middleRight);
+    renderer.endFrame(target, viewport, output, renderer.updateBloom(target));
+
+    QVERIFY(renderer.beginFrame(target, viewport, output, {}, {}, nullptr, false, true));
+    QCOMPARE(red(middleLeft), 0.0f);
+    QCOMPARE(red(middleRight), 0.0f);
+    QVERIFY(renderer.diagnosticStatus().contains(QStringLiteral(":clear_px=1034:clear_rects=1")));
+    renderer.endFrame(target, viewport, output, renderer.updateBloom(target));
     QCOMPARE(glGetError(), GLenum(GL_NO_ERROR));
 }
 
@@ -467,8 +597,8 @@ void GpuTests::gpuResourcesFollowEglContext()
         glClearBufferfv(GL_COLOR, 0, dark);
         const Region region(0, 0, size.width(), size.height());
         QVERIFY(renderer.prepareTargets(target, viewport));
-        QVERIFY(renderer.beginFrame(target, viewport, region));
-        renderer.endFrame(target, viewport, region, renderer.updateBloom(target, {}));
+        QVERIFY(renderer.beginFrame(target, viewport, region, {}));
+        renderer.endFrame(target, viewport, region, renderer.updateBloom(target));
         QVERIFY(std::abs(readPixel(16, 16)[0] - dark[0]) < .001f);
         QCOMPARE(glGetError(), GLenum(GL_NO_ERROR));
     };
@@ -533,8 +663,8 @@ void GpuTests::failedGpuContextIsReleasedOnReplacement()
     glClearBufferfv(GL_COLOR, 0, dark);
     auto &renderer = replacement->renderer;
     QVERIFY(renderer.prepareTargets(target, viewport));
-    QVERIFY(renderer.beginFrame(target, viewport, region));
-    renderer.endFrame(target, viewport, region, renderer.updateBloom(target, {}));
+    QVERIFY(renderer.beginFrame(target, viewport, region, {}));
+    renderer.endFrame(target, viewport, region, renderer.updateBloom(target));
     QVERIFY(std::abs(readPixel(16, 16)[0] - dark[0]) < .001f);
     QCOMPARE(glGetError(), GLenum(GL_NO_ERROR));
 }
@@ -566,8 +696,8 @@ void GpuTests::brightSourceProducesBloom()
         QVERIFY(renderer.initialize());
         QVERIFY(renderer.prepareTargets(target, viewport));
         const Region output(0, 0, 128, 96);
-        QVERIFY(renderer.beginFrame(target, viewport, output));
         const Region source(56, 40, 16, 16);
+        QVERIFY(renderer.beginFrame(target, viewport, output, beforeBloom ? source : Region()));
         const auto drawBrightSource = [] {
             glEnable(GL_SCISSOR_TEST);
             glScissor(56, 40, 16, 16);
@@ -578,7 +708,7 @@ void GpuTests::brightSourceProducesBloom()
         if (beforeBloom) {
             drawBrightSource();
         }
-        const bool bloomOk = renderer.updateBloom(target, beforeBloom ? source : Region());
+        const bool bloomOk = renderer.updateBloom(target);
         if (!beforeBloom) {
             drawBrightSource();
         }
@@ -599,49 +729,82 @@ void GpuTests::brightSourceProducesBloom()
 void GpuTests::movingBloomMatchesFullRepaint_data()
 {
     QTest::addColumn<QSize>("size");
-    QTest::newRow("even") << QSize(640, 360);
-    QTest::newRow("odd") << QSize(641, 359);
-    QTest::newRow("portrait") << QSize(360, 640);
-    QTest::newRow("short-side") << QSize(1024, 64);
+    QTest::addColumn<double>("scale");
+    QTest::addColumn<int>("transform");
+    QTest::addColumn<bool>("direct");
+    QTest::addColumn<int>("transfer");
+    const int sdr = int(TransferFunction::gamma22);
+    QTest::newRow("even") << QSize(640, 360) << 1.0 << int(OutputTransform::Normal) << true << sdr;
+    QTest::newRow("odd") << QSize(641, 359) << 1.0 << int(OutputTransform::Normal) << true << sdr;
+    QTest::newRow("portrait") << QSize(360, 640) << 1.0 << int(OutputTransform::Normal) << true << sdr;
+    QTest::newRow("short-side") << QSize(1024, 64) << 1.0 << int(OutputTransform::Normal) << true << sdr;
+    QTest::newRow("fractional") << QSize(641, 359) << 1.6 << int(OutputTransform::Normal) << true << sdr;
+    QTest::newRow("fractional-rotated") << QSize(641, 359) << 1.25 << int(OutputTransform::Rotate90) << true << sdr;
+    QTest::newRow("fractional-blit") << QSize(641, 359) << 1.25 << int(OutputTransform::Normal) << false << sdr;
+    QTest::newRow("hdr-pq") << QSize(1280, 719) << 1.0 << int(OutputTransform::Normal) << true
+        << int(TransferFunction::PerceptualQuantizer);
+    QTest::newRow("hdr-hlg-rotated") << QSize(641, 359) << 1.25 << int(OutputTransform::Rotate90) << true
+        << int(TransferFunction::HLG);
 }
 
 void GpuTests::movingBloomMatchesFullRepaint()
 {
     QFETCH(QSize, size);
-    const QRect output(QPoint(), size);
-    const auto cd = std::make_shared<ColorDescription>(Colorimetry::BT709,
-        TransferFunction(TransferFunction::gamma22, 0, 80), 80, 0, 80, 80);
+    QFETCH(double, scale);
+    QFETCH(int, transform);
+    QFETCH(bool, direct);
+    QFETCH(int, transfer);
+    const OutputTransform rotation{OutputTransform::Kind(transform)};
+    const QSize deviceSize = rotation.map(size);
+    const RectF outputRect(QPointF(-211, 37), QSizeF(deviceSize) / scale);
+    const Rect output = outputRect.roundedOut();
+    const auto atOutput = [&](QRect rect) {
+        return rect.translated(output.topLeft());
+    };
+    const bool hdr = transfer != int(TransferFunction::gamma22);
+    const double peak = hdr ? 1000.0 : 80.0;
+    const auto cd = std::make_shared<ColorDescription>(hdr ? Colorimetry::BT2020 : Colorimetry::BT709,
+        TransferFunction(TransferFunction::Type(transfer), 0, peak), 80, 0, 80, peak);
     // Reference redraws the whole scene. The second run preserves all pixels outside
     // damage, as KWin does. A moving/disappearing source must leave the same image.
-    const std::array<QRect, 7> sources{{QRect(size.width()/8, size.height()/6, 16, 16),
-        QRect(size.width()/8+15, size.height()/6+7, 16, 16),
-        QRect(size.width()/2, size.height()/2, 16, 16),
-        QRect(size.width()-12, size.height()-12, 12, 12), {}, {}, {}}};
+    const int w = output.width();
+    const int h = output.height();
+    const std::array<QRect, 7> sources{{atOutput(QRect(w/8, h/6, 16, 16)),
+        atOutput(QRect(w/8+15, h/6+7, 16, 16)),
+        atOutput(QRect(w/2, h/2, 16, 16)),
+        atOutput(QRect(w-12, h-12, 15, 15)), {}, {}, {}}};
+    const QRect secondSource = atOutput(QRect(3*w/4, h/8, 14, 14));
     const std::array<QRect, sources.size()> postBloom{{{}, {},
-        QRect(size.width()/4, size.height()/4, 8, 8), {},
-        QRect(5, 5, 8, 8), QRect(size.width()/2, 5, 8, 8), {}}};
+        atOutput(QRect(w/4, h/4, 8, 8)), {},
+        atOutput(QRect(w-35, h-35, 8, 8)), atOutput(QRect(w/2, 5, 8, 8)), {}}};
     std::array<std::vector<float>, sources.size()> reference;
     const GLfloat background[]{.04f, .06f, .08f, 1};
     const GLfloat bright[]{4, 2, 1, 1};
     const GLfloat triangle[]{.4f, .8f, 1.2f, 1};
-    const int reach = int(std::ceil(baclickfx::bloomReachPx(size, 1.0))) + 2;
-    const auto region = [](const QRect &rect) {
-        return Region(Rect(rect.x(), rect.y(), rect.width(), rect.height()));
-    };
-    const auto clearRect = [&](const Rect &rect, const GLfloat *color) {
+    const auto clearRect = [](const Rect &rect, int height, const GLfloat *color) {
         glEnable(GL_SCISSOR_TEST);
-        glScissor(rect.x(), size.height() - rect.bottom(), rect.width(), rect.height());
+        glScissor(rect.x(), height - rect.bottom(), rect.width(), rect.height());
         glClearBufferfv(GL_COLOR, 0, color);
         glDisable(GL_SCISSOR_TEST);
     };
     for (bool partial : {false, true}) {
         auto texture = baclickfx::allocateTexture(GL_RGBA16F, size);
+        texture->setContentTransform(rotation);
         GLFramebuffer fbo(texture.get());
         QVERIFY(fbo.valid());
-        RenderTarget target(&fbo, cd);
-        RenderViewport viewport(RectF(0, 0, size.width(), size.height()), 1.0, target, QPoint());
+        GLFramebuffer wrapper(fbo.handle(), size);
+        RenderTarget target(direct ? &fbo : &wrapper, cd);
+        RenderViewport viewport(outputRect, scale, target, QPoint());
+        const auto sceneRect = [&](const QRect &logical) {
+            const Rect grid = viewport.scaledRenderRect();
+            const Rect relative = RectF(logical).scaled(scale).rounded().translated(-grid.topLeft());
+            return relative.scaled(double(deviceSize.width()) / grid.width(),
+                                   double(deviceSize.height()) / grid.height()).rounded()
+                           .intersected(Rect(QPoint(), deviceSize));
+        };
         GLFramebuffer::pushFramebuffer(&fbo);
         const auto popFramebuffer = qScopeGuard([] { GLFramebuffer::popFramebuffer(); });
+        glViewport(0, 0, size.width(), size.height());
         glClearBufferfv(GL_COLOR, 0, background);
         {
             GPURenderer renderer;
@@ -650,24 +813,41 @@ void GpuTests::movingBloomMatchesFullRepaint()
             Region previous;
             for (std::size_t frame = 0; frame < sources.size(); ++frame) {
                 const QRect source = sources[frame];
-                const QRect glow = source.isEmpty() ? QRect()
-                    : source.adjusted(-reach, -reach, reach, reach).intersected(output);
+                Region sourceRegion{Rect(source)};
+                if (frame == 2) {
+                    sourceRegion += Rect(secondSource);
+                }
                 const QRect post = postBloom[frame];
-                const QRect postDamage = post.isEmpty() ? QRect()
-                    : post.adjusted(-1, -1, 1, 1).intersected(output);
-                const Region damage = partial ? region(glow).united(region(postDamage)) : region(output);
+                const Region postDamage = post.isEmpty() ? Region()
+                    : Region(Rect(post).grownBy(QMargins(1, 1, 1, 1)).intersected(output));
+                Region damage = partial ? postDamage : Region(output);
+                if (partial) {
+                    damage += GPURenderer::bloomCompositeRegion(sourceRegion, outputRect, scale, deviceSize)
+                        .intersected(output);
+                    for (const Rect &rect : sourceRegion.rects()) {
+                        damage += rect.grownBy(QMargins(1, 1, 1, 1)).intersected(output);
+                    }
+                }
                 const Region repaint = damage.united(previous);
                 for (const Rect &rect : repaint.rects()) {
-                    clearRect(rect, background);
+                    clearRect(rotation.map(sceneRect(QRect(rect)), deviceSize), size.height(), background);
                 }
-                QVERIFY(renderer.beginFrame(target, viewport, repaint));
-                if (!source.isEmpty()) {
-                    clearRect(Rect(source.x(), source.y(), source.width(), source.height()), bright);
+                QVERIFY(renderer.beginFrame(target, viewport, damage, partial ? sourceRegion : Region(output), postDamage));
+                if (partial && frame == 4) {
+                    // The old halo is cleared, and only the post-Bloom triangle
+                    // needs fresh background for the final composite.
+                    const auto imported = QRegularExpression(QStringLiteral("import_px=([0-9]+)"))
+                                              .match(renderer.diagnosticStatus());
+                    QVERIFY(imported.hasMatch());
+                    const Rect device = sceneRect(QRect(postDamage.boundingRect()));
+                    QCOMPARE(imported.captured(1).toLongLong(), qint64(device.width()) * device.height());
                 }
-                const Region bloomUpdate = region(partial ? source : output);
-                const bool bloomOk = renderer.updateBloom(target, bloomUpdate);
+                for (const Rect &rect : sourceRegion.rects()) {
+                    clearRect(sceneRect(QRect(rect)), deviceSize.height(), bright);
+                }
+                const bool bloomOk = renderer.updateBloom(target);
                 if (!post.isEmpty()) {
-                    clearRect(Rect(post.x(), post.y(), post.width(), post.height()), triangle);
+                    clearRect(sceneRect(post), deviceSize.height(), triangle);
                 }
                 renderer.endFrame(target, viewport, damage, bloomOk);
                 std::vector<float> pixels(std::size_t(size.width()) * size.height() * 4);
@@ -693,7 +873,215 @@ void GpuTests::movingBloomMatchesFullRepaint()
     QCOMPARE(glGetError(), GLenum(GL_NO_ERROR));
 }
 
-void GpuTests::hdrToSdrClearsDesktopBloomOutsideParticleSources()
+void GpuTests::trailBloomBoundsMatchFullSource_data()
+{
+    QTest::addColumn<double>("scale");
+    QTest::addColumn<int>("transform");
+    QTest::addColumn<bool>("rgba8");
+    QTest::newRow("normal") << 1.0 << int(OutputTransform::Normal) << false;
+    QTest::newRow("fractional") << 1.6 << int(OutputTransform::Normal) << false;
+    QTest::newRow("rotated-fractional") << 1.25 << int(OutputTransform::Rotate90) << false;
+    QTest::newRow("RGBA8") << 1.25 << int(OutputTransform::Normal) << true;
+}
+
+void GpuTests::trailBloomBoundsMatchFullSource()
+{
+    QFETCH(double, scale);
+    QFETCH(int, transform);
+    QFETCH(bool, rgba8);
+    const QSize size = rgba8 ? QSize(640, 360) : QSize(641, 359);
+    const OutputTransform rotation{OutputTransform::Kind(transform)};
+    const QSize deviceSize = rotation.map(size);
+    const RectF outputRect(rgba8 ? QPointF(-200, 40) : QPointF(-211, 37), QSizeF(deviceSize) / scale);
+    const Rect output = outputRect.roundedOut();
+    const auto color = std::make_shared<ColorDescription>(Colorimetry::BT709,
+        TransferFunction(TransferFunction::gamma22, 0, 80), 80, 0, 80, 80);
+    auto texture = baclickfx::allocateTexture(rgba8 ? GL_RGBA8 : GL_RGBA16F, size);
+    QVERIFY(texture);
+    texture->setContentTransform(rotation);
+    GLFramebuffer fbo(texture.get());
+    QVERIFY(fbo.valid());
+    const RenderTarget target(&fbo, color);
+    const RenderViewport viewport(outputRect, scale, target, QPoint());
+    auto trail = baclickfx::buildSubsystemMap(1, 1, outputRect.height(), outputRect.width()).trail;
+    trail.hdrGain = 12;
+    GLFramebuffer::pushFramebuffer(&fbo);
+    const auto popFramebuffer = qScopeGuard([] { GLFramebuffer::popFramebuffer(); });
+    glViewport(0, 0, size.width(), size.height());
+    const GLfloat background[]{.15f, .28f, .37f, 1};
+    const GLfloat white[]{1, 1, 1, 1};
+    std::array<std::vector<float>, 3> reference;
+    for (bool tight : {false, true}) {
+        GPURenderer renderer;
+        QVERIFY(renderer.initialize());
+        QVERIFY(renderer.prepareTargets(target, viewport));
+        for (std::size_t frame = 0; frame < reference.size(); ++frame) {
+            glClearBufferfv(GL_COLOR, 0, background);
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(0, 0, size.width() / 5, size.height());
+            glClearBufferfv(GL_COLOR, 0, white);
+            glDisable(GL_SCISSOR_TEST);
+
+            TrailStream stream;
+            if (frame < 2) {
+                // Include caps, sharp turns, a pen-up, and samples created at a different output scale.
+                const QPointF origin = outputRect.topLeft() + QPointF(18, outputRect.height() / 3 + 42 * frame);
+                QPointF from = origin;
+                stream.beginStroke(from, trail.worldUnitPx);
+                for (int i = 1; i <= 29; ++i) {
+                    const QPointF to = origin + QPointF(i * 7, 30 * std::sin(.31 * i));
+                    stream.addSegment(from, to, trail.worldUnitPx * (i < 12 ? 1.0 : 1.6));
+                    from = to;
+                }
+                from = origin + QPointF(44, 30);
+                stream.beginStroke(from, trail.worldUnitPx);
+                stream.addSegment(from, from + QPointF(-25, 18), trail.worldUnitPx);
+            }
+            const auto strokes = buildTrailStrokes(stream, trail);
+            QList<QRect> bounds;
+            for (const StrokeData &stroke : strokes) {
+                appendTrailBloomBounds(stroke, bounds);
+            }
+            QList<Rect> rects;
+            for (const QRect &rect : bounds) {
+                rects.append(Rect(rect));
+            }
+            const Region source = Region::fromUnsortedRects(rects);
+            if (frame < 2) {
+                QVERIFY(!source.isEmpty());
+            }
+            QVERIFY(renderer.beginFrame(target, viewport, output, tight ? source : Region(output)));
+            renderer.renderTrail(strokes, trail, outputRect.topLeft());
+            const bool bloomOk = renderer.updateBloom(target);
+            QVERIFY(bloomOk);
+            renderer.endFrame(target, viewport, output, bloomOk);
+
+            std::vector<float> pixels(std::size_t(size.width()) * size.height() * 4);
+            if (rgba8) {
+                std::vector<unsigned char> bytes(pixels.size());
+                glReadPixels(0, 0, size.width(), size.height(), GL_RGBA, GL_UNSIGNED_BYTE, bytes.data());
+                std::transform(bytes.begin(), bytes.end(), pixels.begin(), [](unsigned char value) {
+                    return value / 255.0f;
+                });
+            } else {
+                glReadPixels(0, 0, size.width(), size.height(), GL_RGBA, GL_FLOAT, pixels.data());
+            }
+            if (!tight) {
+                reference[frame] = std::move(pixels);
+                continue;
+            }
+            float maxDelta = 0;
+            for (std::size_t i = 0; i < pixels.size(); ++i) {
+                maxDelta = std::max(maxDelta, std::abs(pixels[i] - reference[frame][i]));
+            }
+            const float tolerance = rgba8 ? 1.0f / 255.0f + 1e-6f : .001f;
+            QVERIFY2(maxDelta <= tolerance, qPrintable(QStringLiteral("frame=%1 maxDelta=%2").arg(frame).arg(maxDelta)));
+        }
+    }
+    QVERIFY(reference.front() != reference.back());
+    QCOMPARE(glGetError(), GLenum(GL_NO_ERROR));
+}
+
+void GpuTests::overlayOnlyWritesDesktopDamage_data()
+{
+    QTest::addColumn<int>("transform");
+    QTest::addColumn<double>("scale");
+    QTest::addColumn<bool>("reuseBloom");
+    QTest::newRow("cached-normal") << int(OutputTransform::Normal) << 1.0 << true;
+    QTest::newRow("cached-fractional-rotated") << int(OutputTransform::Rotate90) << 1.25 << true;
+    QTest::newRow("fresh-normal") << int(OutputTransform::Normal) << 1.0 << false;
+    QTest::newRow("fresh-fractional-rotated") << int(OutputTransform::Rotate90) << 1.25 << false;
+}
+
+void GpuTests::overlayOnlyWritesDesktopDamage()
+{
+    QFETCH(int, transform);
+    QFETCH(double, scale);
+    QFETCH(bool, reuseBloom);
+    const QSize size(320, 240);
+    const OutputTransform rotation{OutputTransform::Kind(transform)};
+    const QSize sceneSize = rotation.map(size);
+    const RectF outputRect(QPointF(-40, 88), QSizeF(sceneSize) / scale);
+    const Region output(outputRect.roundedOut());
+    const auto color = std::make_shared<ColorDescription>(Colorimetry::BT709,
+        TransferFunction(TransferFunction::gamma22, 0, 80), 80, 0, 80, 80);
+    auto texture = baclickfx::allocateTexture(GL_RGBA16F, size);
+    QVERIFY(texture);
+    texture->setContentTransform(rotation);
+    GLFramebuffer fbo(texture.get());
+    QVERIFY(fbo.valid());
+    const RenderTarget target(&fbo, color);
+    const RenderViewport viewport(outputRect, scale, target, QPoint());
+    const GLfloat background[]{.08f, .12f, .18f, 1};
+    const GLfloat bright[]{6, 4, 2, 1};
+    const auto clearRect = [](const Rect &rect, int height, const GLfloat *value) {
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(rect.x(), height - rect.bottom(), rect.width(), rect.height());
+        glClearBufferfv(GL_COLOR, 0, value);
+        glDisable(GL_SCISSOR_TEST);
+    };
+    const Rect source(96, 104, 24, 24);
+    const auto logicalSource = viewport.mapFromDeviceCoordinatesAligned(source);
+    // The two damaged islands cover the bright source and part of its halo.
+    const Region damage = Region(86, 99, 46, 37).united(Rect(133, 94, 12, 11));
+    const Rect untouched = rotation.map(Rect(141, 119, 7, 6), sceneSize);
+
+    GLFramebuffer::pushFramebuffer(&fbo);
+    const auto pop = qScopeGuard([] { GLFramebuffer::popFramebuffer(); });
+    glViewport(0, 0, size.width(), size.height());
+    glClearBufferfv(GL_COLOR, 0, background);
+    GPURenderer renderer;
+    QVERIFY(renderer.initialize());
+    QVERIFY(renderer.prepareTargets(target, viewport));
+    QVERIFY(renderer.beginFrame(target, viewport, output, logicalSource));
+    clearRect(source, sceneSize.height(), bright);
+    QVERIFY(renderer.updateBloom(target));
+    renderer.endFrame(target, viewport, output, true);
+
+    // KWin repainted the damage. A sentinel outside both islands must
+    // survive either kind of overlay draw unchanged.
+    const GLfloat sentinel[]{.125f, .25f, .5f, 1};
+    clearRect(untouched, size.height(), sentinel);
+    const std::size_t elements = std::size_t(size.width()) * size.height() * 4;
+    std::vector<float> expected(elements), actual(elements);
+    glReadPixels(0, 0, size.width(), size.height(), GL_RGBA, GL_FLOAT, expected.data());
+    Region outputDamage;
+    for (const Rect &rect : damage.rects()) {
+        const Rect mapped = rotation.map(rect, sceneSize);
+        outputDamage += mapped;
+        clearRect(mapped, size.height(), background);
+    }
+    if (reuseBloom) {
+        QVERIFY(!renderer.recomposeCachedFrame(target, viewport, nullptr, output, damage, true));
+        QVERIFY(renderer.recomposeCachedFrame(target, viewport, nullptr, output, damage, false));
+        QVERIFY(renderer.reusesParticleLayer());
+        QVERIFY(!renderer.frameAllocatedTargets());
+        QVERIFY(renderer.diagnosticStatus().contains(QStringLiteral(":import_px=1834:")));
+    } else {
+        QVERIFY(renderer.beginFrame(target, viewport, output, logicalSource, {}, &damage));
+        const GLfloat brighter[]{12, 8, 4, 1};
+        clearRect(source, sceneSize.height(), brighter);
+        QVERIFY(renderer.updateBloom(target));
+        renderer.endFrame(target, viewport, output, true);
+    }
+    glReadPixels(0, 0, size.width(), size.height(), GL_RGBA, GL_FLOAT, actual.data());
+    float maxDiff = 0;
+    for (std::size_t i = 0; i < elements; ++i) {
+        if (!reuseBloom) {
+            const auto pixel = int(i / 4);
+            const auto coord = QPoint(pixel % size.width(), size.height() - pixel / size.width() - 1);
+            if (outputDamage.contains(coord)) {
+                continue;
+            }
+        }
+        maxDiff = std::max(maxDiff, std::abs(expected[i] - actual[i]));
+    }
+    QVERIFY2(maxDiff <= .001f, qPrintable(QString::number(maxDiff)));
+    QVERIFY(!glIsEnabled(GL_SCISSOR_TEST));
+    QCOMPARE(glGetError(), GLenum(GL_NO_ERROR));
+}
+
+void GpuTests::hdrToSdrClearsPreviousGlow()
 {
     const QSize size(128, 96);
     auto texture = baclickfx::allocateTexture(GL_RGBA16F, size);
@@ -714,24 +1102,30 @@ void GpuTests::hdrToSdrClearsDesktopBloomOutsideParticleSources()
     GPURenderer renderer;
     QVERIFY(renderer.initialize());
 
-    // HDR 桌面本身是亮源，粒子亮源区域为空。
     const Region output(0, 0, size.width(), size.height());
-    const GLfloat bright[]{.75f, .75f, .75f, 1};
-    glClearBufferfv(GL_COLOR, 0, bright);
+    const Region source(37, 37, 22, 22);
+    const GLfloat backdrop[]{.40f, .42f, .44f, 1};
+    const GLfloat particle[]{4, 2, 2, 0};
+    glViewport(0, 0, size.width(), size.height());
+    glClearBufferfv(GL_COLOR, 0, backdrop);
     QVERIFY(renderer.prepareTargets(hdrTarget, hdrView));
-    QVERIFY(renderer.beginFrame(hdrTarget, hdrView, output));
-    const bool hdrBloom = renderer.updateBloom(hdrTarget, {});
+    QVERIFY(renderer.beginFrame(hdrTarget, hdrView, output, source));
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(37, 37, 22, 22);
+    glClearBufferfv(GL_COLOR, 0, particle);
+    glDisable(GL_SCISSOR_TEST);
+    const bool hdrBloom = renderer.updateBloom(hdrTarget);
     QVERIFY(hdrBloom);
     renderer.endFrame(hdrTarget, hdrView, output, hdrBloom);
-    QVERIFY(readPixel(64, 48)[0] > bright[0] + .01f);
+    QVERIFY(std::abs(readPixel(60, 48)[0] - backdrop[0]) > .005f);
 
     // 复用同尺寸目标。SDR 帧只合成一块小区域，且仍然没有 Bloom 前的粒子。
     const GLfloat dark[]{.04f, .05f, .06f, 1};
     glClearBufferfv(GL_COLOR, 0, dark);
     const Region damage(60, 44, 8, 8);
     QVERIFY(renderer.prepareTargets(sdrTarget, sdrView));
-    QVERIFY(renderer.beginFrame(sdrTarget, sdrView, damage));
-    const bool sdrBloom = renderer.updateBloom(sdrTarget, {});
+    QVERIFY(renderer.beginFrame(sdrTarget, sdrView, damage, {}));
+    const bool sdrBloom = renderer.updateBloom(sdrTarget);
     QVERIFY(sdrBloom);
     renderer.endFrame(sdrTarget, sdrView, damage, sdrBloom);
     const auto pixel = readPixel(64, 48);
@@ -740,14 +1134,14 @@ void GpuTests::hdrToSdrClearsDesktopBloomOutsideParticleSources()
     }
 }
 
-void GpuTests::wideGamutSdrDesktopBloomMatchesFullRepaint_data()
+void GpuTests::wideGamutDesktopPreserved_data()
 {
     QTest::addColumn<bool>("p3");
     QTest::newRow("P3") << true;
     QTest::newRow("BT2020") << false;
 }
 
-void GpuTests::wideGamutSdrDesktopBloomMatchesFullRepaint()
+void GpuTests::wideGamutDesktopPreserved()
 {
     QFETCH(bool, p3);
     const QSize size(128, 96);
@@ -776,18 +1170,407 @@ void GpuTests::wideGamutSdrDesktopBloomMatchesFullRepaint()
         GPURenderer renderer;
         QVERIFY(renderer.initialize());
         QVERIFY(renderer.prepareTargets(target, viewport));
-        QVERIFY(renderer.beginFrame(target, viewport, full ? output : damage));
-        // 亮源来自局部重绘区域以外的桌面，当前帧没有粒子亮源。
-        const bool bloom = renderer.updateBloom(target, full ? output : Region());
+        QVERIFY(renderer.beginFrame(target, viewport, full ? output : damage, full ? output : Region()));
+        // 饱和的桌面内容在无粒子的区域保持原样。
+        const bool bloom = renderer.updateBloom(target);
         renderer.endFrame(target, viewport, full ? output : damage, bloom);
-        QVERIFY(bloom);
-        QVERIFY(readPixel(64, 48)[0] > dark[0] + .01f);
+        QCOMPARE(bloom, full);
+        QVERIFY(std::abs(readPixel(64, 48)[0] - dark[0]) < .001f);
         std::vector<float> pixels(std::size_t(8 * size.height() * 4));
         glReadPixels(64, 0, 8, size.height(), GL_RGBA, GL_FLOAT, pixels.data());
         if (full) {
             reference = std::move(pixels);
         } else {
             QCOMPARE(pixels, reference);
+        }
+    }
+    QCOMPARE(glGetError(), GLenum(GL_NO_ERROR));
+}
+
+void GpuTests::incrementalDesktopBloomMatchesFullRepaint_data()
+{
+    QTest::addColumn<int>("transfer");
+    QTest::addColumn<int>("transform");
+    QTest::addColumn<double>("scale");
+    QTest::addColumn<bool>("direct");
+    QTest::newRow("HDR-PQ") << int(TransferFunction::PerceptualQuantizer) << int(OutputTransform::Normal) << 1.0 << true;
+    QTest::newRow("HDR-HLG-rotated-fractional") << int(TransferFunction::HLG) << int(OutputTransform::Rotate90) << 1.25 << true;
+    QTest::newRow("HDR-PQ-blit-fractional") << int(TransferFunction::PerceptualQuantizer) << int(OutputTransform::Normal) << 1.6 << false;
+    QTest::newRow("P3-SDR") << int(TransferFunction::gamma22) << int(OutputTransform::Normal) << 1.0 << true;
+}
+
+void GpuTests::incrementalDesktopBloomMatchesFullRepaint()
+{
+    QFETCH(int, transfer);
+    QFETCH(int, transform);
+    QFETCH(double, scale);
+    QFETCH(bool, direct);
+    const QSize size(641, 359);
+    const auto rotation = OutputTransform(OutputTransform::Kind(transform));
+    const QSize scene = rotation.map(size);
+    const QRectF outputRect(QPointF(-101, 37), QSizeF(scene) / scale);
+    const bool sdr = transfer == int(TransferFunction::gamma22);
+    const auto color = std::make_shared<ColorDescription>(sdr ? Colorimetry::DisplayP3 : Colorimetry::BT2020,
+        TransferFunction(TransferFunction::Type(transfer), 0, sdr ? 80 : 1000), 80, 0, 80, 80);
+    const Region fullOutput(RectF(outputRect).roundedOut());
+    const Rect overlay(scene.width() / 2 - 80, scene.height() / 2 - 48, 160, 96);
+    const Rect highlightA(overlay.x() + 8, overlay.y() + 20, 43, 9);
+    const Rect highlightB(overlay.x() + 47, overlay.y() + 22, 45, 17);
+    const Rect unrelatedHighlight(overlay.right() + 3, overlay.y() + 5, 45, 52);
+    const Rect triangle(overlay.x() + 65, overlay.y() + 60, 7, 7);
+    const GLfloat dark[]{.12f, .1f, .08f, 1};
+    const GLfloat highlight[]{sdr ? 1.f : .74f, sdr ? 0.f : .66f, .06f, 1};
+    const GLfloat particle[]{4.f, 2.f, 1.f, .35f};
+    const GLfloat postBloom[]{.5f, 1.f, 2.f, 1};
+    const auto clearRect = [](const Rect &rect, int height, const GLfloat *rgba) {
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(rect.x(), height - rect.bottom(), rect.width(), rect.height());
+        glClearBufferfv(GL_COLOR, 0, rgba);
+        glDisable(GL_SCISSOR_TEST);
+    };
+    constexpr int frameCount = 9;
+    std::array<std::vector<float>, frameCount> reference;
+    const qint64 outputPixels = qint64(scene.width()) * scene.height();
+    qint64 largestLocalImport = 0;
+    float maxPixelError = 0.0f;
+    for (bool incremental : {false, true}) {
+        auto texture = baclickfx::allocateTexture(GL_RGBA16F, size);
+        QVERIFY(texture);
+        texture->setContentTransform(rotation);
+        GLFramebuffer fbo(texture.get());
+        QVERIFY(fbo.valid());
+        GLFramebuffer wrapper(fbo.handle(), size);
+        const RenderTarget target(direct ? &fbo : &wrapper, color);
+        const RenderViewport viewport(outputRect, scale, target, QPoint());
+        const Region logicalOverlay(viewport.mapFromDeviceCoordinatesAligned(overlay));
+        const Region logicalTriangle(viewport.mapFromDeviceCoordinatesAligned(triangle));
+        GLFramebuffer::pushFramebuffer(&fbo);
+        const auto pop = qScopeGuard([] { GLFramebuffer::popFramebuffer(); });
+        glViewport(0, 0, size.width(), size.height());
+        glClearBufferfv(GL_COLOR, 0, dark);
+        GPURenderer renderer;
+        QVERIFY(renderer.initialize());
+        QVERIFY(renderer.prepareTargets(target, viewport));
+
+        for (int frame = 0; frame < frameCount; ++frame) {
+            const Rect currentHighlight = (frame == 0 || frame == 4) ? highlightA
+                : (frame == 1 || frame == 5 || frame == 6 || frame == 7) ? highlightB : Rect();
+            const bool skip = frame == 2;
+            const bool reuse = frame == 5;
+            Region damage(overlay);
+            damage += unrelatedHighlight;
+            if (frame == 8) {
+                // Prefilter taps span this one-pixel gap in otherwise full damage.
+                damage = Region(Rect(QPoint(), scene)).subtracted(Rect(0, 0, 1, 1));
+            }
+            for (const Rect &rect : damage.rects()) {
+                clearRect(rotation.map(rect, scene), size.height(), dark);
+            }
+            if (!currentHighlight.isEmpty()) {
+                clearRect(rotation.map(currentHighlight, scene), size.height(), highlight);
+            }
+            if (frame % 2) {
+                clearRect(rotation.map(unrelatedHighlight, scene), size.height(), highlight);
+            }
+
+            if (!skip) {
+                const int pose = reuse ? 4 : frame;
+                const Rect source = frame == 7 ? Rect() : Rect(overlay.x() + pose * 9 + 11, overlay.y() + 24, 18, 15);
+                const Region logicalSource = source.isEmpty() ? Region() : Region(viewport.mapFromDeviceCoordinatesAligned(source));
+                // The reference fills the entire Bloom pyramid and imports the full
+                // background, using the same damage mask for final compositing.
+                QVERIFY(renderer.beginFrame(target, viewport, logicalOverlay,
+                                            incremental ? logicalSource : fullOutput,
+                                            logicalTriangle, &damage, reuse));
+                if (!reuse) {
+                    const auto imported = QRegularExpression(QStringLiteral("import_px=([0-9]+)"))
+                                              .match(renderer.diagnosticStatus());
+                    QVERIFY(imported.hasMatch());
+                    const auto pixels = imported.captured(1).toLongLong();
+                    if (incremental) {
+                        QVERIFY(pixels > 0 && pixels < outputPixels / 10);
+                        largestLocalImport = std::max(largestLocalImport, pixels);
+                    } else {
+                        QCOMPARE(pixels, outputPixels);
+                    }
+                }
+                if (!source.isEmpty()) {
+                    clearRect(source, scene.height(), particle);
+                }
+                QVERIFY(renderer.updateBloom(target));
+                clearRect(triangle, scene.height(), postBloom);
+                renderer.endFrame(target, viewport, logicalOverlay, true);
+            }
+            std::vector<float> pixels(std::size_t(size.width()) * size.height() * 4);
+            glReadPixels(0, 0, size.width(), size.height(), GL_RGBA, GL_FLOAT, pixels.data());
+            if (!incremental) {
+                reference[frame] = std::move(pixels);
+            } else {
+                float maxError = 0.0f;
+                for (std::size_t i = 0; i < pixels.size(); ++i) {
+                    maxError = std::max(maxError, std::abs(pixels[i] - reference[frame][i]));
+                }
+                maxPixelError = std::max(maxPixelError, maxError);
+                QVERIFY2(maxError <= .002f, qPrintable(QStringLiteral("frame=%1 maxError=%2").arg(frame).arg(maxError)));
+            }
+        }
+        if (incremental) {
+            const auto status = renderer.diagnosticStatus();
+            QVERIFY(status.contains(QStringLiteral(":bloom_local=7:bloom_reuse=1")));
+        }
+    }
+    qInfo() << "Max RGB/A difference:" << maxPixelError
+            << "Largest local import:" << largestLocalImport << "of" << outputPixels << "pixels";
+    QCOMPARE(glGetError(), GLenum(GL_NO_ERROR));
+}
+
+void GpuTests::transparentParticleLayerBlendsAndReuses_data()
+{
+    QTest::addColumn<int>("transfer");
+    QTest::addColumn<double>("peak");
+    QTest::addColumn<double>("reference");
+    QTest::newRow("linear") << int(TransferFunction::linear) << 80.0 << 80.0;
+    QTest::newRow("sRGB") << int(TransferFunction::sRGB) << 80.0 << 80.0;
+    QTest::newRow("HDR compositor") << int(TransferFunction::gamma22) << 900.0 << 500.0;
+    QTest::newRow("PQ") << int(TransferFunction::PerceptualQuantizer) << 10000.0 << 500.0;
+}
+
+void GpuTests::transparentParticleLayerBlendsAndReuses()
+{
+    QFETCH(int, transfer);
+    QFETCH(double, peak);
+    QFETCH(double, reference);
+    const QSize size(192, 144);
+    const Region output(Rect(QPoint(), size));
+    const Region particles(24, 32, 12, 16);
+    const Region damage(0, 0, 96, 96);
+    const auto &primaries = peak > reference ? Colorimetry::BT2020 : Colorimetry::BT709;
+    const TransferFunction tf(TransferFunction::Type(transfer), 0, peak);
+    const auto color = std::make_shared<ColorDescription>(primaries, tf, reference, 0, reference, peak);
+    auto texture = baclickfx::allocateTexture(GL_RGBA16F, size);
+    QVERIFY(texture);
+    GLFramebuffer fbo(texture.get());
+    QVERIFY(fbo.valid());
+    GLFramebuffer wrapper(fbo.handle(), size);
+    // This target has no sampleable texture. Transparent mode must still avoid a blit.
+    const RenderTarget target(&wrapper, color);
+    const RenderTarget sampleable(&fbo, color);
+    const RenderViewport viewport(RectF(0, 0, size.width(), size.height()), 1, target, {});
+    GLFramebuffer::pushFramebuffer(&fbo);
+    const auto pop = qScopeGuard([] { GLFramebuffer::popFramebuffer(); });
+    glViewport(0, 0, size.width(), size.height());
+    GPURenderer renderer;
+    QVERIFY(renderer.initialize());
+    QVERIFY(renderer.prepareTargets(target, viewport));
+
+    const GLfloat desktop[]{.25f, .375f, .5f, .75f};
+    const GLfloat changedDesktop[]{.5f, .375f, .25f, .625f};
+    const GLfloat foreground[]{.4f, .2f, .1f, .25f};
+    const auto toOutput = Colorimetry::BT709.relativeColorimetricTo(primaries);
+    const float black = tf.whiteNitsToEncoded(0);
+    const float referenceWhite = tf.whiteNitsToEncoded(reference);
+    const auto assertPixel = [](const std::array<float, 4> &actual, const GLfloat *expected) {
+        for (int i = 0; i < 4; ++i) {
+            QVERIFY(std::abs(actual[i] - expected[i]) < .002f);
+        }
+    };
+    glClearBufferfv(GL_COLOR, 0, desktop);
+    QVERIFY(renderer.beginFrame(target, viewport, output, particles, {}, &damage, false, true));
+    QVERIFY(renderer.diagnosticStatus().contains(QStringLiteral("import_mode=none")));
+    QVERIFY(renderer.diagnosticStatus().contains(QStringLiteral(":bg=0x0:")));
+    QVERIFY(renderer.diagnosticStatus().contains(QStringLiteral(":import_px=0:")));
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(24, size.height() - 48, 12, 16);
+    glClearBufferfv(GL_COLOR, 0, foreground);
+    glDisable(GL_SCISSOR_TEST);
+    renderer.endFrame(target, viewport, output, renderer.updateBloom(target));
+    assertPixel(readPixel(90, size.height() - 90), desktop);
+    const auto first = readPixel(28, size.height() - 40);
+    const auto encodedForeground = tf.nitsToEncoded(toOutput.map(QVector3D(.4f, .2f, .1f)) * float(reference));
+    const TransferFunction gameSdr(TransferFunction::sRGB, 0, 1);
+    const double luminance = .4 * .2126 + .2 * .7152 + .1 * .0722;
+    const float backgroundWeight = 1.0f - gameSdr.whiteNitsToEncoded(luminance);
+    const GLfloat expected[]{
+        encodedForeground.x() + (desktop[0] - black) * backgroundWeight,
+        encodedForeground.y() + (desktop[1] - black) * backgroundWeight,
+        encodedForeground.z() + (desktop[2] - black) * backgroundWeight,
+        desktop[3],
+    };
+    assertPixel(first, expected);
+
+    glClearBufferfv(GL_COLOR, 0, changedDesktop);
+    QVERIFY(renderer.beginFrame(target, viewport, output, particles, {}, &damage, true, true));
+    QVERIFY(renderer.reusesParticleLayer());
+    renderer.endFrame(target, viewport, output, renderer.updateBloom(target));
+    const auto second = readPixel(28, size.height() - 40);
+    QVERIFY(std::abs(second[0] - first[0] - (.5f - .25f) * backgroundWeight) < .002f);
+    QVERIFY(std::abs(second[3] - changedDesktop[3]) < .002f);
+
+    glClearBufferfv(GL_COLOR, 0, desktop);
+    QVERIFY(renderer.beginFrame(target, viewport, output, {}, {}, &damage, false, true));
+    renderer.endFrame(target, viewport, output, renderer.updateBloom(target));
+    assertPixel(readPixel(28, size.height() - 40), desktop);
+
+    // A saturated highlight from an additive trail has zero material alpha.
+    // It must retain the same game SDR color over both black and reference white.
+    const GLfloat highlight[]{.08f, .25f, 2.5f, 0.f};
+    const auto encodedHighlight = tf.nitsToEncoded(toOutput.map(QVector3D(.08f, .25f, 1.0f)) * float(reference));
+    const float highlightBackground = tf.whiteNitsToEncoded(std::min(peak, reference * 1.5));
+    for (const float backdrop : {black, referenceWhite, highlightBackground}) {
+        const GLfloat neutral[]{backdrop, backdrop, backdrop, .75f};
+        glClearBufferfv(GL_COLOR, 0, neutral);
+        QVERIFY(renderer.beginFrame(sampleable, viewport, output, {}, particles, &damage,
+                                    false, true));
+        const bool bloomOk = renderer.updateBloom(sampleable);
+        QVERIFY(bloomOk);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(24, size.height() - 48, 12, 16);
+        glClearBufferfv(GL_COLOR, 0, highlight);
+        glDisable(GL_SCISSOR_TEST);
+        renderer.endFrame(sampleable, viewport, output, bloomOk);
+        const GLfloat expectedHighlight[]{encodedHighlight.x(), encodedHighlight.y(), encodedHighlight.z(), .75f};
+        assertPixel(readPixel(28, size.height() - 40), expectedHighlight);
+        assertPixel(readPixel(90, size.height() - 90), neutral);
+    }
+
+    if (transfer == TransferFunction::sRGB) {
+        // A blue halo must fade into a near-white backdrop. Keep the same
+        // Bloom cache so we can recover its light from the black-background sample.
+        constexpr float pale = .92f;
+        const GLfloat dark[]{0, 0, 0, 1};
+        const GLfloat neutral[]{pale, pale, pale, 1};
+        const GLfloat blue[]{0, 0, 2.5f, 0};
+        glClearBufferfv(GL_COLOR, 0, dark);
+        QVERIFY(renderer.beginFrame(sampleable, viewport, output, particles, {}, nullptr, false, true));
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(24, size.height() - 48, 12, 16);
+        glClearBufferfv(GL_COLOR, 0, blue);
+        glDisable(GL_SCISSOR_TEST);
+        renderer.endFrame(sampleable, viewport, output, renderer.updateBloom(sampleable));
+        const auto darkHalo = readPixel(22, size.height() - 40);
+        QVERIFY(darkHalo[2] > .05f);
+        const float haloCoverage = gameSdr.whiteNitsToEncoded(gameSdr.whiteEncodedToNits(darkHalo[2]) * .0722);
+        glClearBufferfv(GL_COLOR, 0, neutral);
+        QVERIFY(renderer.beginFrame(sampleable, viewport, output, particles, {}, nullptr, true, true));
+        QVERIFY(renderer.reusesParticleLayer());
+        renderer.endFrame(sampleable, viewport, output, renderer.updateBloom(sampleable));
+        const auto halo = readPixel(22, size.height() - 40);
+        QVERIFY(std::abs(halo[0] - pale * (1.0f - haloCoverage)) < .003f);
+        QVERIFY(halo[2] > pale);
+    }
+
+    glClearBufferfv(GL_COLOR, 0, desktop);
+    QVERIFY(renderer.beginFrame(sampleable, viewport, output, {}, {}, &damage, true));
+    QVERIFY(!renderer.reusesParticleLayer());
+    renderer.endFrame(sampleable, viewport, output, renderer.updateBloom(sampleable));
+    QVERIFY(renderer.diagnosticStatus().contains(QStringLiteral("import_mode=blit")));
+    QCOMPARE(glGetError(), GLenum(GL_NO_ERROR));
+}
+
+void GpuTests::linearBlendingUsesGameSdr_data()
+{
+    QTest::addColumn<int>("transfer");
+    QTest::addColumn<int>("transform");
+    QTest::addColumn<double>("scale");
+    QTest::addColumn<bool>("sampleable");
+    QTest::newRow("SDR") << int(TransferFunction::sRGB) << int(OutputTransform::Normal) << 1.0 << true;
+    QTest::newRow("HDR") << int(TransferFunction::gamma22) << int(OutputTransform::Normal) << 1.0 << true;
+    QTest::newRow("PQ-fractional") << int(TransferFunction::PerceptualQuantizer) << int(OutputTransform::Normal) << 1.6 << false;
+    QTest::newRow("HDR-rotated") << int(TransferFunction::gamma22) << int(OutputTransform::Rotate90) << 1.25 << true;
+    QTest::newRow("HDR-flipped") << int(TransferFunction::gamma22) << int(OutputTransform::FlipX) << 1.25 << true;
+}
+
+void GpuTests::linearBlendingUsesGameSdr()
+{
+    QFETCH(int, transfer);
+    QFETCH(int, transform);
+    QFETCH(double, scale);
+    QFETCH(bool, sampleable);
+    const bool hdr = transfer != TransferFunction::sRGB;
+    const auto &primaries = hdr ? Colorimetry::BT2020 : Colorimetry::BT709;
+    const double reference = hdr ? 500 : 80;
+    const double peak = transfer == TransferFunction::PerceptualQuantizer ? 10000 : hdr ? 900 : 80;
+    const TransferFunction tf(TransferFunction::Type(transfer), 0, peak);
+    const auto cd = std::make_shared<ColorDescription>(primaries, tf, reference, 0, reference, peak);
+    const QSize size(192, 144);
+    const OutputTransform rotation{OutputTransform::Kind(transform)};
+    auto texture = baclickfx::allocateTexture(GL_RGBA16F, size);
+    QVERIFY(texture);
+    texture->setContentTransform(rotation);
+    GLFramebuffer fbo(texture.get());
+    QVERIFY(fbo.valid());
+    GLFramebuffer wrapper(fbo.handle(), size);
+    const RenderTarget target(sampleable ? &fbo : &wrapper, cd);
+    const QSize sceneSize = target.transformedSize();
+    const RectF outputRect(QPointF(-23, 37), QSizeF(sceneSize) / scale);
+    const Region output(outputRect.roundedOut());
+    const RenderViewport viewport(outputRect, scale, target, QPoint());
+    const Rect particlePixels(38, 46, 16, 16);
+    const Region particleRegion(viewport.mapFromDeviceCoordinatesAligned(particlePixels));
+    const Rect targetPixels = rotation.map(particlePixels, sceneSize);
+    const auto clearArea = [](const Rect &rect, int height, const GLfloat *rgba) {
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(rect.x(), height - rect.bottom(), rect.width(), rect.height());
+        glClearBufferfv(GL_COLOR, 0, rgba);
+        glDisable(GL_SCISSOR_TEST);
+    };
+    GLFramebuffer::pushFramebuffer(&fbo);
+    const auto pop = qScopeGuard([] { GLFramebuffer::popFramebuffer(); });
+    glViewport(0, 0, size.width(), size.height());
+    GPURenderer renderer;
+    QVERIFY(renderer.initialize());
+    QVERIFY(renderer.prepareTargets(target, viewport));
+
+    const float unaffectedHighlight = tf.whiteNitsToEncoded(reference * (hdr ? 1.5 : .6));
+    const GLfloat untouched[]{unaffectedHighlight, unaffectedHighlight, unaffectedHighlight, .875f};
+    const QVector3D emission(.12f, .09f, 1.3f);
+    const GLfloat particle[]{emission.x(), emission.y(), emission.z(), .25f};
+    const auto toDisplay = Colorimetry::BT709.relativeColorimetricTo(primaries);
+    const auto toGame = primaries.relativeColorimetricTo(Colorimetry::BT709);
+    const auto clipSdr = [](const QVector3D &rgb) {
+        return QVector3D(std::clamp(rgb.x(), 0.f, 1.f), std::clamp(rgb.y(), 0.f, 1.f),
+                         std::clamp(rgb.z(), 0.f, 1.f));
+    };
+    const std::array backgrounds{QVector3D(), QVector3D(.72f, .76f, .81f),
+        hdr ? QVector3D(1.6f, 1.45f, 1.3f) : QVector3D(.18f, .36f, .52f)};
+    for (std::size_t i = 0; i < backgrounds.size(); ++i) {
+        const bool reuse = i != 0;
+        glClearBufferfv(GL_COLOR, 0, untouched);
+        const Region damage = reuse ? Region(particlePixels) : Region(Rect(QPoint(), sceneSize));
+        const QVector3D desktop = tf.nitsToEncoded(toDisplay.map(backgrounds[i]) * float(reference));
+        const GLfloat backdrop[]{desktop.x(), desktop.y(), desktop.z(), .625f};
+        clearArea(targetPixels, size.height(), backdrop);
+
+        QVERIFY(renderer.beginFrame(target, viewport, output, {}, particleRegion, &damage, reuse));
+        QCOMPARE(renderer.reusesParticleLayer(), reuse);
+        if (!reuse) {
+            clearArea(particlePixels, sceneSize.height(), particle);
+        }
+        renderer.updateBloom(target);
+        renderer.endFrame(target, viewport, output, false);
+        QVERIFY(renderer.diagnosticStatus().contains(QStringLiteral("import_mode=blit")));
+
+        const auto actual = readPixel(targetPixels.x() + 8, size.height() - targetPixels.y() - 8);
+        const QVector3D linearDesktop = tf.encodedToNits(desktop) / float(reference);
+        const QVector3D gameDesktop = clipSdr(toGame.map(linearDesktop));
+        const QVector3D result = toDisplay.map(clipSdr(gameDesktop * .75f + emission))
+            + (linearDesktop - toDisplay.map(gameDesktop)) * .75f;
+        const auto expected = tf.nitsToEncoded(result * float(reference));
+        for (int channel = 0; channel < 3; ++channel) {
+            QVERIFY2(std::abs(actual[channel] - expected[channel]) < .002f,
+                     qPrintable(QStringLiteral("channel %1: actual %2 expected %3")
+                         .arg(channel).arg(actual[channel]).arg(expected[channel])));
+        }
+        QCOMPARE(actual[3], .625f);
+        const float brightest = std::max({actual[0], actual[1], actual[2]});
+        if (hdr && i == 2) {
+            QVERIFY(tf.whiteEncodedToNits(brightest) > reference * 1.1);
+        } else {
+            QVERIFY(tf.whiteEncodedToNits(brightest) <= reference * 1.001);
+        }
+        const auto outside = readPixel(5, 5);
+        for (int channel = 0; channel < 4; ++channel) {
+            QVERIFY(std::abs(outside[channel] - untouched[channel]) < .001f);
         }
     }
     QCOMPARE(glGetError(), GLenum(GL_NO_ERROR));
@@ -836,15 +1619,8 @@ void GpuTests::outputColorMatchesGameWorkingSpace()
         QVERIFY(renderer.initialize());
         QVERIFY(renderer.prepareTargets(target, viewport));
         const Region output(0, 0, 32, 32);
-        QVERIFY(renderer.beginFrame(target, viewport, output));
-        if (hlg) {
-            const auto decoded = readPixel(1, 1);
-            const auto expected = primaries.relativeColorimetricTo(Colorimetry::BT709)
-                .map(tf.encodedToNits(QVector3D(before[0], before[1], before[2])) / 80.f);
-            for (int ch = 0; ch < 3; ++ch) {
-                QVERIFY(std::abs(decoded[ch] - expected[ch]) < .001f);
-            }
-        }
+        QVERIFY(renderer.beginFrame(target, viewport, output, Region(8, 8, 16, 16)));
+        QCOMPARE(readPixel(1, 1), (std::array<float, 4>{}));
         glEnable(GL_SCISSOR_TEST);
         glScissor(8, 8, 16, 16);
         // Source color is in the original game's linear BT.709 working space.
@@ -852,7 +1628,7 @@ void GpuTests::outputColorMatchesGameWorkingSpace()
         const GLfloat source[]{.125f, .25f, .5f, 1};
         glClearBufferfv(GL_COLOR, 0, source);
         glDisable(GL_SCISSOR_TEST);
-        renderer.endFrame(target, viewport, output, renderer.updateBloom(target, Region(8, 8, 16, 16)));
+        renderer.endFrame(target, viewport, output, renderer.updateBloom(target));
     }
     const auto actual = readPixel(16, 16);
     const auto outside = readPixel(1, 1);
@@ -924,8 +1700,8 @@ void GpuTests::patternedBackgroundRoundTrips()
         QVERIFY(renderer.initialize());
         QVERIFY(renderer.prepareTargets(target, viewport));
         const Region dirty(-202, 44, 37, 29);
-        QVERIFY(renderer.beginFrame(target, viewport, dirty));
-        renderer.endFrame(target, viewport, dirty, renderer.updateBloom(target, Region()));
+        QVERIFY(renderer.beginFrame(target, viewport, dirty, {}));
+        renderer.endFrame(target, viewport, dirty, renderer.updateBloom(target));
     }
     glReadPixels(0, 0, size.width(), size.height(), GL_RGBA, GL_FLOAT, after.data());
     float maxError = 0;
@@ -982,7 +1758,7 @@ void GpuTests::overlappingParticlesUseAdditiveBlendEquation()
         const GLenum hostRgb = i == 2 ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD;
         const GLenum hostAlpha = i == 2 ? GL_MAX : GL_FUNC_ADD;
         glBlendEquationSeparate(hostRgb, hostAlpha);
-        QVERIFY(renderer.beginFrame(target, viewport, output));
+        QVERIFY(renderer.beginFrame(target, viewport, output, output));
         if (i != 1) {
             renderer.renderTrail(strokes, params.trail, {});
         }
@@ -995,7 +1771,7 @@ void GpuTests::overlappingParticlesUseAdditiveBlendEquation()
         }
         frames[i].resize(std::size_t(size.width()) * size.height() * 4);
         glReadPixels(0, 0, size.width(), size.height(), GL_RGBA, GL_FLOAT, frames[i].data());
-        const bool bloomOk = renderer.updateBloom(target, output);
+        const bool bloomOk = renderer.updateBloom(target);
         renderer.endFrame(target, viewport, output, bloomOk);
         if (i < composited.size()) {
             composited[i].resize(frames[i].size());
@@ -1025,6 +1801,141 @@ void GpuTests::overlappingParticlesUseAdditiveBlendEquation()
     QVERIFY(outputDifference > 1.f / 255);
     QVERIFY2(hostDifference < .001f, qPrintable(QStringLiteral("Inherited blend equation changed RGB by %1").arg(hostDifference)));
     QCOMPARE(glGetError(), GLenum(GL_NO_ERROR));
+}
+
+void GpuTests::compositingWithAndWithoutDesktop_data()
+{
+    QTest::addColumn<int>("bits");
+    QTest::addColumn<double>("scale");
+    QTest::addColumn<int>("transform");
+    QTest::addColumn<bool>("direct");
+    QTest::addColumn<bool>("hdr");
+    QTest::newRow("rgb8") << 8 << 1.0 << int(OutputTransform::Normal) << true << false;
+    QTest::newRow("rgb10") << 10 << 1.0 << int(OutputTransform::Normal) << true << false;
+    QTest::newRow("fractional") << 8 << 1.25 << int(OutputTransform::Normal) << true << false;
+    QTest::newRow("rotated") << 8 << 1.25 << int(OutputTransform::Rotate90) << true << false;
+    QTest::newRow("hdr") << 10 << 1.0 << int(OutputTransform::Normal) << true << true;
+    QTest::newRow("blit") << 8 << 1.0 << int(OutputTransform::Normal) << false << false;
+}
+
+void GpuTests::compositingWithAndWithoutDesktop()
+{
+    QFETCH(int, bits);
+    QFETCH(double, scale);
+    QFETCH(int, transform);
+    QFETCH(bool, direct);
+    QFETCH(bool, hdr);
+    const QSize size(480, 360);
+    const GLenum pixelType = bits == 8 ? GL_UNSIGNED_BYTE : GL_UNSIGNED_INT_2_10_10_10_REV;
+    auto texture = baclickfx::allocateTexture(bits == 8 ? GL_RGBA8 : GL_RGB10_A2, size);
+    QVERIFY(texture);
+    texture->setContentTransform(OutputTransform(OutputTransform::Kind(transform)));
+    texture->setFilter(GL_LINEAR);
+    GLFramebuffer fbo(texture.get());
+    QVERIFY(fbo.valid());
+    GLFramebuffer wrapper(fbo.handle(), size);
+    const double maxNits = hdr ? 160 : 80;
+    const auto cd = std::make_shared<ColorDescription>(Colorimetry::BT709,
+        TransferFunction(TransferFunction::gamma22, 0, maxNits), 80, 0, maxNits, maxNits);
+    const RenderTarget target(direct ? &fbo : &wrapper, cd);
+    const QSize transformed = target.transformedSize();
+    const RectF output(-80, 32, transformed.width() / scale, transformed.height() / scale);
+    const RenderViewport viewport(output, scale, target, QPoint());
+    const QPointF origin = output.topLeft();
+    const QPointF center = output.center();
+    const Region damage(output.rounded());
+    const auto params = baclickfx::buildSubsystemMap(1, 1, output.height(), output.width());
+    const auto mesh = baclickfx::loadMeshProfiles(BA_CLICK_FX_SOURCE_DIR "/assets/Cylinder002.obj");
+    QVERIFY(!mesh.cylinder002.mesh.faces.empty());
+
+    const unsigned maxCode = (1u << bits) - 1;
+    std::vector<std::uint32_t> background(size.width() * size.height());
+    for (int y = 0; y < size.height(); ++y) {
+        for (int x = 0; x < size.width(); ++x) {
+            const unsigned r = (x / 7 + y / 11) % 2 ? maxCode / 20 : maxCode / 2;
+            const unsigned g = maxCode * x / size.width();
+            const unsigned b = maxCode * y / size.height();
+            if (bits == 8) {
+                auto *pixel = reinterpret_cast<unsigned char *>(&background[y * size.width() + x]);
+                pixel[0] = r;
+                pixel[1] = g;
+                pixel[2] = b;
+                pixel[3] = 255;
+            } else {
+                background[y * size.width() + x] = r | (g << 10) | (b << 20) | (3u << 30);
+            }
+        }
+    }
+    const GLboolean dither = glIsEnabled(GL_DITHER);
+    glDisable(GL_DITHER);
+    const auto restoreDither = qScopeGuard([=] {
+        if (dither) {
+            glEnable(GL_DITHER);
+        }
+    });
+    GLFramebuffer::pushFramebuffer(target.framebuffer());
+    const auto pop = qScopeGuard([] { GLFramebuffer::popFramebuffer(); });
+    glViewport(0, 0, size.width(), size.height());
+    std::array<std::vector<std::uint32_t>, 3> reference;
+    bool backgroundChangedComposite = false;
+    for (bool skipBackground : {false, true}) {
+        GPURenderer renderer;
+        QVERIFY(renderer.initialize());
+        QVERIFY(renderer.prepareTargets(target, viewport));
+        for (int frame = 0; frame < 3; ++frame) {
+            texture->bind();
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, size.width(), size.height(), GL_RGBA, pixelType, background.data());
+            const QPointF pos = center + QPointF(frame * 46 - 35, -11);
+            baclickfx::Rng rng(42);
+            auto ring = makeClickInstance(pos, params, 1, rng);
+            auto meshTri = makeClickInstance(pos + QPointF(6, 0), params, 1, rng);
+            auto post = makeClickInstance(pos + QPointF(89, 34), params, 1, rng);
+            initializeClickBirth(ring, 1.0 / 60);
+            initializeClickBirth(meshTri, 1.0 / 60);
+            initializeClickBirth(post, 1.0 / 60);
+            advanceClickInstance(ring, .065);
+            advanceClickInstance(meshTri, .023);
+            advanceClickInstance(post, .065);
+            const Region source = frame < 2 ? Region(Rect(int(pos.x()) - 70, int(pos.y()) - 62, 146, 128))
+                                           : Region();
+            const Region postRegion(Rect(int(post.center.x()) - 31, int(post.center.y()) - 31, 62, 62));
+            TrailStream trail;
+            trail.beginStroke(pos + QPointF(-20, 0));
+            trail.addSegment(pos + QPointF(-20, 0), pos + QPointF(20, 1));
+            QVERIFY(renderer.beginFrame(target, viewport, damage, source, postRegion, nullptr, false, skipBackground));
+            if (frame < 2) {
+                // Guarantee a bright halo on both low-precision targets.
+                const QPointF local = (pos - origin) * scale;
+                const GLfloat highlight[]{6, 3, 2, 0};
+                glEnable(GL_SCISSOR_TEST);
+                glScissor(int(local.x()) - 8, transformed.height() - int(local.y()) - 8, 16, 16);
+                glClearBufferfv(GL_COLOR, 0, highlight);
+                glDisable(GL_SCISSOR_TEST);
+                renderer.renderTrail(buildTrailStrokes(trail, params.trail), params.trail, origin);
+                renderer.renderClickBase(ring, origin);
+                renderer.renderClickBase(meshTri, origin);
+                renderer.renderClickMeshTri(ring, mesh.cylinder002, origin);
+                renderer.renderClickMeshTri(meshTri, mesh.cylinder002, origin);
+            }
+            const bool bloomOk = renderer.updateBloom(target);
+            QVERIFY(bloomOk);
+            renderer.renderClickAdditive(post, origin);
+            renderer.endFrame(target, viewport, damage, bloomOk);
+            const auto status = renderer.diagnosticStatus();
+            QVERIFY(status.contains(skipBackground ? QStringLiteral("import_mode=none")
+                            : QStringLiteral("import_mode=blit")));
+            std::vector<std::uint32_t> actual(background.size());
+            glReadPixels(0, 0, size.width(), size.height(), GL_RGBA, pixelType, actual.data());
+            QCOMPARE(glGetError(), GLenum(GL_NO_ERROR));
+            QVERIFY(actual != background);
+            if (!skipBackground) {
+                reference[frame] = std::move(actual);
+            } else {
+                backgroundChangedComposite |= actual != reference[frame];
+            }
+        }
+    }
+    QVERIFY(backgroundChangedComposite);
 }
 
 QTEST_GUILESS_MAIN(GpuTests)

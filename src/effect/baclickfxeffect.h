@@ -22,10 +22,14 @@
 #include <QPointF>
 #include <QPointer>
 #include <QJsonObject>
+#include <QTimer>
 #include <QUuid>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
+#include <deque>
+#include <optional>
 #include <vector>
 
 Q_DECLARE_LOGGING_CATEGORY(KWIN_BA_CLICK_FX)
@@ -46,6 +50,7 @@ public:
 
     void reconfigure(ReconfigureFlags flags) override;
     bool isActive() const override;
+    bool blocksDirectScanout() const override;
     int requestedEffectChainPosition() const override;
     QString debug(const QString &parameter) const override;
 
@@ -68,13 +73,22 @@ private:
                       const Region &deviceRegion, LogicalOutput *screen) override;
     void releaseRenderDevice(const RenderDevice *device) override;
 
-    /// 原生移动事件立即更新过滤状态；轨迹在呈现帧中采样。
+    /// 原生移动事件更新过滤状态，限帧时也记录拖尾采样。
     void handlePointerMotion(const QPointF &position) override;
 
     /// 读取 `[Effect-ba-click-fx]` 配置并重建运行时参数。
     void loadConfig();
     void applyPreview(const QJsonObject &preview);
     void setTriggerButtons(int buttons);
+    void setFrameRateLimit(int fps);
+    void setProtectDesktop(bool enabled);
+    void setSkipBackground(bool skip);
+    int animationFrameRate(const LogicalOutput *screen) const;
+    void requestInputRepaint(const QPointF &position);
+    void scheduleAnimationRepaint();
+    Rect animationWakeRect(const QPoint &cursor, const LogicalOutput *screen) const;
+    void requestAnimationTick(const QPoint &cursor, const LogicalOutput *screen);
+    void recordSkippedOverlay(const LogicalOutput *screen, bool gpuBusy, bool wasVisible);
 
     /// 定位并加载 Cylinder002 OBJ 网格。
     void loadMeshes();
@@ -92,7 +106,7 @@ private:
      */
     bool renderGpu(GPURenderer &gpu, const RenderTarget &renderTarget,
                    const RenderViewport &viewport, const LogicalOutput *screen,
-                   const QRectF &outputRect);
+                   const QRectF &outputRect, const Region &deviceDamage, bool reuseBloom);
     void watchOutput(LogicalOutput *screen);
     void invalidateOutputTargets(LogicalOutput *screen);
 
@@ -116,6 +130,8 @@ private:
 
     /// 根据累计路径距离追加拖尾采样并触发 Ring4 发射。
     void updateDrag(const QPointF &pos, double elapsed, LogicalOutput *output);
+    void queueTrailMotion(const QPointF &pos);
+    void flushTrailMotion(double elapsed);
 
     /// 结束拖动会话；已有拖尾点继续按寿命老化。
     void endDrag();
@@ -142,7 +158,8 @@ private:
     enum class InputPhase { Trigger, HeldMotion };
 
     /// 按住手势沿用起点的桌面/应用许可；全屏抑制对所有输入阶段实时生效。
-    bool isEffectAllowedAt(const QPointF &pos, InputPhase phase = InputPhase::Trigger) const;
+    bool isEffectAllowedAt(const QPointF &pos, InputPhase phase = InputPhase::Trigger,
+                           std::optional<Window *> *cachedHit = nullptr) const;
 
     /// 检查窗口及其 transient 主窗口是否命中应用排除规则。
     bool isWindowExcluded(const Window *window) const;
@@ -186,8 +203,14 @@ private:
     std::vector<PendingClick> m_pendingClicks;
     std::vector<ClickInstance> m_instances;
     std::vector<TriBurstInstance> m_bursts;
+    struct TrailMotion {
+        QPointF position;
+        std::chrono::steady_clock::time_point timestamp;
+    };
     struct TrailSession {
         TrailStream stream;
+        QPointF startPosition;
+        std::deque<TrailMotion> motion;
         QPointer<LogicalOutput> output;
         double timeScale = 1.0;
         baclickfx::Subsystem trailParams;
@@ -208,9 +231,42 @@ private:
 
     // 帧时钟；0 表示第一帧仅建立时间基准。
     baclickfx::OutputFrameClock m_frameClock;
+    baclickfx::AdaptiveOverlayRate m_adaptiveRate;
+    struct OutputFrameBudget {
+        std::chrono::steady_clock::time_point deadline;
+        std::array<baclickfx::OverlayCostEstimate, 2> cpuCosts;
+        bool skipped = false;
+        bool holdSnapshot = false;
+        std::uint64_t draws = 0;
+        std::uint64_t budgetSkips = 0;
+        std::uint64_t gpuBusySkips = 0;
+        std::uint64_t visibleSkips = 0;
+        std::uint64_t deferredUpdates = 0;
+        std::uint64_t cachedDraws = 0;
+    };
+    QHash<const LogicalOutput *, OutputFrameBudget> m_frameBudgets;
+    bool m_blocksDirectScanout = false;
+    int m_frameRateLimit = baclickfx::defaults::kFrameRateLimitDefault;
+    bool m_protectDesktop = baclickfx::defaults::kProtectDesktopDefault;
+    bool m_skipBackground = baclickfx::defaults::kSkipBackgroundDefault;
+    std::uint64_t m_animationTicks = 0;
+    std::uint64_t m_overlayDraws = 0;
+    std::uint64_t m_skipFrameBudget = 0;
+    std::uint64_t m_skipGpuBusy = 0;
+    QTimer m_frameRepaintTimer;
+    struct OutputSnapshot {
+        Region painted;
+        bool current = false;
+        std::chrono::steady_clock::time_point renderedAt{};
+        bool interrupted = false;
+
+        bool canHold(std::chrono::steady_clock::time_point now) const;
+    };
+    QHash<const LogicalOutput *, OutputSnapshot> m_snapshotOutputs;
+    Region m_otherOutputRepaint;
     bool m_dragIdle = false;
 
-    // 用于输入诊断：是否收到原生移动通知；几何始终逐呈现帧采样。
+    // 用于输入诊断：是否收到原生移动通知。
     bool m_motionEventsWork = false;
 
     // 以下区域均使用全局逻辑坐标。缓存结果可确保预绘制、背景导入、Bloom 和最终
@@ -218,7 +274,8 @@ private:
     Region m_lastDirty;
     // 未做 Bloom 外扩的内容区域。
     Region m_lastContent;
-    Region m_lastBloomSource;
+    Region m_lastBloomDamage; // KWin 重绘使用的分块亮源范围。
+    Region m_lastBloomSource; // Bloom 预筛选使用的亮源范围。
     Region m_lastPostBloom;
     // 输入回调可在下一个模拟帧之前创建拖尾会话。
     bool m_contentRegionsDirty = true;
@@ -234,10 +291,6 @@ private:
     // 上一帧合成区域用于在内容消失后额外重绘一次，清除残留像素。
     bool m_paintedLastFrame = false;
     Region m_lastPainted;
-
-    // 背景导入区域为当前 dirty 与上一帧绘制区域的并集，用于覆盖私有 HDR 目标中的
-    // 旧粒子。最终 composite 仍只使用当前 dirty 区域。
-    Region m_lastClearArea;
 
     bool logsInstances() const;
     bool logsFrames() const;

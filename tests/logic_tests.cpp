@@ -77,6 +77,10 @@ private Q_SLOTS:
     void nativeFrameSplitsAtSourceMaximumStep();
     void nativeRetirementKeepsExactLifetimeBoundary();
     void frameSamplingFollowsScreenRefreshRate();
+    void frameRateLimitPreservesElapsedTime();
+    void adaptiveCadenceBacksOffAndRecovers();
+    void effectDrawsOnlyWhenFrameBudgetFits();
+    void trailSamplesPreserveCornersAndAgeBetweenFrames();
     void coldClickAdvancesOnSecondFrame();
     void longFrameUsesSeparateParticleAndTrailClocks();
     void mixedRefreshSamplingUsesCursorOutput();
@@ -99,6 +103,115 @@ void LogicTests::frameSamplingFollowsScreenRefreshRate()
         QCOMPARE(accepted, rate);
         QCOMPARE(elapsed, period * (rate - 1));
     }
+}
+
+void LogicTests::frameRateLimitPreservesElapsedTime()
+{
+    using namespace std::chrono_literals;
+    for (const auto &[refresh, limit] : {std::pair{60, 30}, std::pair{144, 60}, std::pair{240, 120}}) {
+        baclickfx::OutputFrameClock clock;
+        std::chrono::nanoseconds elapsed{}, last{};
+        int accepted = 0;
+        for (int i = 0; i < refresh; ++i) {
+            const auto now = std::chrono::nanoseconds(1'000'000'000LL * i / refresh);
+            QVERIFY(!clock.take(2, 1, now, limit).accepted);
+            const auto tick = clock.take(1, 1, now, limit);
+            if (tick.accepted) {
+                last = now;
+                elapsed += tick.elapsed;
+                ++accepted;
+            }
+            QVERIFY(!clock.take(1, 1, now, limit).accepted);
+        }
+        QCOMPARE(accepted, limit);
+        QCOMPARE(elapsed, last);
+        const auto late = clock.take(1, 1, 3s, limit);
+        QVERIFY(late.accepted);
+        QCOMPARE(late.elapsed, 3s - last);
+        QCOMPARE(clock.nextTick().value(), 3s + std::chrono::nanoseconds(1'000'000'000 / limit));
+        QVERIFY(!clock.take(1, 1, 3s + 1ms, limit).accepted);
+        // Reconfiguration and waking from idle reset the cadence without losing elapsed time.
+        clock.resetDeadline();
+        QCOMPARE(clock.take(1, 1, 3s + 2ms, limit).elapsed, 2ms);
+        QCOMPARE(clock.take(1, 1, 3s + 3ms, 0).elapsed, 1ms);
+        QVERIFY(!clock.nextTick());
+    }
+}
+
+void LogicTests::adaptiveCadenceBacksOffAndRecovers()
+{
+    using namespace std::chrono_literals;
+    baclickfx::AdaptiveOverlayRate rate;
+    const auto start = baclickfx::AdaptiveOverlayRate::Clock::time_point{} + 1s;
+    QCOMPARE(rate.limit(0, 144000), 0);
+    QCOMPARE(rate.limit(60, 144000), 60);
+    rate.congested(start);
+    QCOMPARE(rate.limit(0, 144000), 118);
+    QCOMPARE(rate.limit(60, 144000), 49);
+    rate.congested(start + 2ms);
+    QCOMPARE(rate.limit(60, 144000), 49);
+    rate.congested(start + 35ms);
+    QCOMPARE(rate.limit(60, 144000), 40);
+    rate.recover(start + 384ms);
+    QCOMPARE(rate.limit(60, 144000), 40);
+    rate.recover(start + 385ms);
+    QCOMPARE(rate.limit(60, 144000), 45);
+    rate.recover(start + 505ms);
+    rate.recover(start + 625ms);
+    rate.recover(start + 745ms);
+    QCOMPARE(rate.limit(0, 144000), 0);
+    QCOMPARE(rate.limit(60, 144000), 60);
+
+    baclickfx::OutputFrameClock clock;
+    QVERIFY(clock.take(1, 1, 1s).accepted);
+    clock.setLimit(40);
+    QVERIFY(!clock.due(1016ms));
+    QVERIFY(clock.due(1025ms));
+    QVERIFY(clock.recentlyUpdated(1025ms, 80ms));
+    clock.deferUntil(1040ms);
+    QVERIFY(!clock.take(1, 1, 1025ms, 40).accepted);
+    QCOMPARE(clock.take(1, 1, 1040ms, 40).elapsed, 40ms);
+}
+
+void LogicTests::effectDrawsOnlyWhenFrameBudgetFits()
+{
+    using namespace std::chrono_literals;
+    using baclickfx::overlayFitsFrame;
+    QVERIFY(!overlayFitsFrame(-1ns, {}, {}, false));
+    QVERIFY(!overlayFitsFrame(1749us, {}, {}, false));
+    QVERIFY(overlayFitsFrame(1750us, {}, {}, false));
+    QVERIFY(overlayFitsFrame(1250us, {}, {}, true));
+    QVERIFY(!overlayFitsFrame(3ms, 3ms, 1ms, false));
+    QVERIFY(!overlayFitsFrame(3ms, 1ms, 3ms, false));
+    // The next frame can draw immediately when its own deadline permits it.
+    QVERIFY(overlayFitsFrame(3750us, 1ms, 3ms, false));
+
+    baclickfx::OverlayCostEstimate estimate;
+    const auto start = std::chrono::steady_clock::time_point{} + 1s;
+    estimate.sample(start, 5ms);
+    estimate.sample(start + 16ms, 1ms);
+    estimate.sample(start, 10ms); // A late GPU query must not overwrite a newer sample.
+    QCOMPARE(estimate.recent(start + 17ms), 4ms);
+    QCOMPARE(estimate.recent(start + 2s), 0ms);
+}
+
+void LogicTests::trailSamplesPreserveCornersAndAgeBetweenFrames()
+{
+    TrailStream trail;
+    trail.beginStroke({0, 0}, 1);
+    trail.advanceTime(.067);
+    QVERIFY(trail.sampleMotion({10, 0}, 1, 3, .052));
+    QVERIFY(trail.sampleMotion({10, 10}, 2, 3, .033));
+    QVERIFY(trail.sampleMotion({0, 10}, 2, 3, .014));
+    QVERIFY(!trail.sampleMotion({0, 11}, 2, 3, .002));
+    QCOMPARE(trail.points().size(), std::size_t(4));
+    QCOMPARE(trail.points()[1].pos, QPointF(10, 0));
+    QCOMPARE(trail.points()[2].pos, QPointF(10, 10));
+    QCOMPARE(trail.points()[2].worldUnitPx, 2.0);
+    QCOMPARE(trail.head().value(), QPointF(0, 11));
+    QVERIFY(trail.points()[1].birthTime < trail.points()[2].birthTime);
+    QVERIFY(trail.points()[2].birthTime < trail.points()[3].birthTime);
+    QVERIFY(trail.points().back().birthTime < trail.time());
 }
 
 void LogicTests::coldClickAdvancesOnSecondFrame()
@@ -839,7 +952,7 @@ void LogicTests::bloomPyramidMatchesPpv2Formula()
     QCOMPARE(params.iterations, 7);
     QVERIFY(std::abs(double(params.sampleScale) - 1.143856) < 1e-5);
     QVERIFY(std::abs(baclickfx::bloomReachPx(QSize(3200, 2000), 1.6)
-                     - 294.04866) < 1e-4);
+                     - 415.26170) < 1e-4);
     // Include downsampling, upsampling and bilinear sampling footprints.
     // The former 60px estimate for 640x360 visibly clipped the outer halo.
     QVERIFY(baclickfx::bloomReachPx(QSize(640, 360), 1.0) > 100);

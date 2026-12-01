@@ -8,20 +8,17 @@
  * - dissolve.frag：MeshTri（FX_SHADER_Dissolve_GachaGauge_P）；
  * - additive.frag：Ring3/Ring4 三角形（FX_SHADER_Additive_0）。
  *
- * 帧处理流程与 Unity UIRenderPass 保持一致：
- * 1. 将屏幕缓冲转换到线性 BT.709 RGBA16F 场景纹理；
- * 2. 按原始混合状态在场景纹理上绘制 UIAlwaysVisible 粒子和拖尾；
- * 3. 执行 PPv2 MXFinalBloom 金字塔；
- * 4. 将 LetterBox 小三角加到线性场景，再计算 `main + bloom * intensity * color`，再转换到输出色域并按其传递函数编码。
- *
- * 场景纹理必须包含真实桌面颜色，因为 Ring 的 `One OneMinusSrcAlpha` 和 Dissolve
- * 的 `SrcAlpha One` 都依赖目标颜色。
+ * 1. 在线性 BT.709 RGBA16F 粒子层绘制 UIAlwaysVisible 粒子和拖尾；
+ * 2. 预筛选中可按粒子的覆盖度叠入线性桌面像素，计算粒子增添的光晕；
+ * 3. 执行 PPv2 MXFinalBloom 金字塔，再将 LetterBox 粒子加到粒子层；
+ * 4. 合成粒子和光晕，映射到 SDR 参考白，再叠到 KWin 的输出。
  */
 
 #pragma once
 
 #include "particles/clickinstance.h"
 #include "baclickfxdefaults.h"
+#include "input/frameclock.h"
 #include "particles/curveutils.h"
 #include "meshprofiles.h"
 #include "particles/subsystems.h"
@@ -33,6 +30,7 @@
 #include <opengl/gltexture.h>
 #include <epoxy/gl.h>
 
+#include <QHash>
 #include <QRectF>
 #include <QSize>
 #include <QString>
@@ -83,20 +81,35 @@ public:
     bool invalidateOutput(const LogicalOutput *output);
     void releaseInvalidatedTargets();
 
+    /// Poll outstanding overlays without flushing or waiting.
+    bool overlayPending(const LogicalOutput *output, std::chrono::steady_clock::time_point now);
+    void markOverlaySubmitted(std::chrono::steady_clock::time_point deadline);
+    bool frameAllocatedTargets() const { return m_frameAllocatedTargets; }
+
     /**
      * 导入桌面背景并开始渲染当前输出的 HDR 帧。
      *
      * @param renderTarget KWin 输出目标，同时提供源像素和颜色传递函数。
      * @param viewport 当前输出的几何、缩放和投影信息。
-     * @param importRegion 需要从桌面导入的全局逻辑区域。
+     * @param compositeRegion 本帧最终合成区域，使用全局逻辑坐标。
+     * @param bloomSourceRegion 本帧 Bloom 前绘制的亮源范围，使用全局逻辑坐标。
+     * @param postBloomRegion 本帧 Bloom 后绘制的粒子范围，使用全局逻辑坐标。
+     * @param deviceDamage KWin 已重绘的设备区域，最终合成只写入这些像素。
+     * @param reuseBloom 复用当前模拟快照的 Bloom。
+     * @param skipBackground 将特效层直接叠到输出，光晕也只使用粒子层。
      * @return 背景导入且 HDR 目标绑定成功时返回 `true`。
      *
-     * `importRegion` 必须包含传给 `endFrame()` 的合成区域，以保证覆盖写入使用当前
-     * 桌面内容。调用方还应包含上一帧的绘制区域，用于清除私有场景纹理中的旧亮源。
-     * HDR 输出允许桌面像素超过辉光阈值，因此该模式下始终导入完整输出。
+     * 默认复制光晕预筛选所需的桌面像素，以及本帧的线性合成区域。
      */
     bool beginFrame(const RenderTarget &renderTarget, const RenderViewport &viewport,
-                    const Region &importRegion);
+                    const Region &compositeRegion, const Region &bloomSourceRegion,
+                    const Region &postBloomRegion = {}, const Region *deviceDamage = nullptr,
+                    bool reuseBloom = false, bool skipBackground = false);
+
+    bool reusesParticleLayer() const { return m_frameReusesBloom; }
+    bool recomposeCachedFrame(const RenderTarget &renderTarget, const RenderViewport &viewport,
+                              const LogicalOutput *output, const Region &compositeRegion,
+                              const Region &deviceDamage, bool skipBackground);
 
     /// 绘制材质队列 4499 中的 Ring。
     void renderClickBase(const ClickInstance &inst, const QPointF &outputOrigin);
@@ -119,15 +132,18 @@ public:
                      const QPointF &outputOrigin);
 
     /// 更新辉光金字塔，保持场景 FBO 绑定，以便继续绘制原版的 LetterBox 图层。
-    /// bloomSourceRegion 是辉光之前绘制的图层范围，使用全局逻辑坐标。
-    bool updateBloom(const RenderTarget &renderTarget, const Region &bloomSourceRegion);
+    bool updateBloom(const RenderTarget &renderTarget);
 
-    /// 叠加已算好的辉光并编码输出。compositeRegion 必须包含在 beginFrame 的导入范围内。
+    /// 在 beginFrame 规划的区域叠加已算好的辉光并编码输出。
     void endFrame(const RenderTarget &renderTarget, const RenderViewport &viewport,
                   const Region &compositeRegion, bool bloomOk);
 
     /// 启用或禁用背景导入、粒子、辉光和最终合成四个阶段的异步 GPU 计时。
     void setProfiling(bool on);
+
+    /// Read only completed timing queries in the current EGL context.
+    std::chrono::nanoseconds recentGpuCost(const LogicalOutput *output, bool reuseBloom,
+                                           std::chrono::steady_clock::time_point now);
 
     /// 同步插件日志级别；错误日志使用 Error+，普通状态日志只使用 Verbose。
     void setLogLevel(baclickfx::defaults::LogLevel level);
@@ -149,9 +165,6 @@ public:
     /// 输出标识和显示模式分开记录，避免相同尺寸的输出被合并统计。
     static QString statsOutputId(const LogicalOutput *output, const QPointF &viewportOrigin);
 
-    /// 广色域转换或 HDR 亮度范围可能使桌面像素进入辉光预筛选。
-    static bool desktopCanContributeBloom(const ColorDescription &color);
-
     /**
      * 计算辉光在单个输出上的最大逻辑像素传播半径。
      *
@@ -159,6 +172,8 @@ public:
      * 尺寸，不能使用虚拟桌面并集。
      */
     static double bloomReachPx(const QSize &devicePx, double scale);
+    static Region bloomCompositeRegion(const Region &source, const RectF &viewport,
+                                       double scale, const QSize &devicePx);
 
 private:
     // 链接后按名称查询顶点属性位置。未使用的属性可能被编译器优化掉，同时本类不依赖
@@ -174,11 +189,12 @@ private:
         // 只有 Dissolve 着色器使用 CustomData0；其他程序的属性位置为 -1。
         int custom0Location = -1;
 
-        explicit operator bool() const { return shader != nullptr; }
+        explicit operator bool() const { return bool(shader); }
         GLShader *get() const { return shader.get(); }
+
     };
 
-    /// 从 shader 目录加载、编译并链接着色器；失败时返回空 `ShaderSet`。
+    /// 从 shader 目录加载、编译并链接着色器；失败时返回空 ShaderSet。
     ShaderSet loadShader(const char *vertexFile, const char *fragmentFile);
 
     /// 为已链接的 shader 创建并初始化专用 VAO。
@@ -188,7 +204,7 @@ private:
     std::unique_ptr<GLTexture> loadTexture(const char *assetName, GLenum wrapMode);
 
     /// 将输出传递函数参数写入已绑定的背景导入或合成着色器。
-    static void setColorSpaceUniforms(GLShader *shader, const RenderTarget &renderTarget, bool toWorkingSpace);
+    static void setColorSpaceUniforms(const ShaderSet &shader, const RenderTarget &renderTarget, bool toWorkingSpace);
 
     /// 将顶点追加到当前 CPU 批次。
     void appendVertex(const ParticleVertex &vertex);
@@ -224,7 +240,6 @@ private:
     std::unique_ptr<GLTexture> m_texTrail;      // 拖尾：FX_TEX_Trail_03.png
 
     // 背景导入、粒子和最终合成着色器。
-    ShaderSet m_shaderBackground;    // 屏幕缓冲 → 线性 HDR（Unity UIRenderPass 第 1 步）
     ShaderSet m_shaderAlphablendAdd; // Ring
     ShaderSet m_shaderDissolve;      // MeshTri
     ShaderSet m_shaderAdditive;      // Ring3/Ring4 三角
@@ -249,8 +264,12 @@ private:
     // 因此每块输出长期复用一套完整尺寸的资源。
     struct OutputTargets
     {
+        ~OutputTargets();
+
         const LogicalOutput *output = nullptr;
         bool invalidated = false;
+        GLsync overlayFence = nullptr;
+        std::chrono::steady_clock::time_point overlayDeadline;
         // 使用 QRectF 以确保边界语义与后续 Qt 几何计算一致。
         QRectF renderRect;  // 全局逻辑矩形和缓存键。
         double scale = 1.0; // 输出缩放和缓存键。
@@ -258,12 +277,13 @@ private:
         QSize devicePx;     // 私有纹理尺寸，保持输出的逻辑方向。
         QSize renderTargetDevicePx; // 旋转后的目标设备尺寸和缓存键。
         int transformKind = 0;       // OutputTransform::Kind 和缓存键。
+        bool firstFrame = true;
 
         // 纹理声明在 FBO 之前，确保成员逆序析构时颜色附件最后释放。
         std::unique_ptr<GLTexture> hdrTexture;
         std::unique_ptr<GLFramebuffer> hdrFbo;
 
-        // 编码后的桌面像素先复制到该纹理，再由背景着色器解码到 hdrFbo。
+        // 无法直接采样时，编码后的桌面像素先复制到这里供光晕预筛选使用。
         // RGBA16F 可保留 HDR 输入，并避免解码前发生定点量化。
         std::unique_ptr<GLTexture> bgTexture;
         std::unique_ptr<GLFramebuffer> bgFbo;
@@ -273,13 +293,20 @@ private:
         std::vector<Region> downRegions;
         std::vector<Region> upRegions;
 
-        // 跨非活动时段保留，确保下次激活时刷新私有 FBO 中的旧内容。
-        Region previousCompositeRegion;
+        qint64 lastImportPixels = 0;
+        qint64 lastPrefilterPixels = 0;
+        qint64 lastParticleClearPixels = 0;
+        qsizetype lastParticleClearRects = 0;
+        qint64 totalImportPixels = 0;
+        quint64 bloomLocalUpdates = 0;
+        quint64 bloomReuses = 0;
 
-        // 上一帧的原始亮源区域。辉光更新使用它与当前亮源区域的并集，使消失的亮源
-        // 同样能够使金字塔失效并被清除。
-        Region previousBloomSourceRegion;
+        // 上一次写入的亮源范围，使用 Bloom 第 0 级的纹理像素坐标。
+        Region previousBloomPrefilter;
+        Region previousParticlePixels;
         std::shared_ptr<const ColorDescription> previousBloomColor;
+        bool bloomValid = false;
+        bool withoutBackground = false;
 
         // PPv2 的 `_SampleScale`，由 Diffusion 和输出尺寸计算。
         float bloomSampleScale = 1.0f;
@@ -288,14 +315,16 @@ private:
     // 使用 unique_ptr 保证输出列表扩容时 m_current 指向的对象地址保持稳定。
     std::vector<std::unique_ptr<OutputTargets>> m_outputs;
     OutputTargets *m_current = nullptr; // 由 prepareTargets() 选择的当前输出。
+    bool selectTargets(const RenderTarget &renderTarget, const RenderViewport &viewport,
+                       const LogicalOutput *output, bool allowAllocation);
 
     /// 按 PPv2 Diffusion 公式为输出创建辉光金字塔并计算采样半径。
     bool prepareBloomPyramid(OutputTargets &targets);
     bool prepareBackgroundTargets();
 
     /// 执行辉光预筛选、降采样和上采样链。
-    bool renderBloom(const Region &globalChangedRegion);
-    bool needsFullBloomRefresh(const ColorDescription &color) const;
+    bool renderBloom(const RenderTarget &renderTarget, const Region &prefilterPixels);
+    bool bloomColorChanged(const ColorDescription &color) const;
 
     /// 恢复 beginFrame() 入口处的混合、视口和裁剪状态。
     void restoreBlendState();
@@ -313,6 +342,14 @@ private:
 
     // 当前帧从输出局部坐标到标准化设备坐标的投影矩阵。
     QMatrix4x4 m_projection;
+
+    // 当前亮源决定桌面采样范围，预筛选还要清除上一帧的亮源。
+    Region m_frameActiveBloomPrefilter;
+    Region m_frameBloomPrefilter;
+    Region m_frameCompositePixels;
+    bool m_frameReusesBloom = false;
+    bool m_frameWithoutBackground = false;
+    bool m_frameAllocatedTargets = false;
 
     // beginFrame() 到 endFrame() 期间保存的 KWin GL 状态。
     bool m_blendStateCaptured = false;
@@ -345,7 +382,11 @@ private:
         std::array<GLuint, kGpuTimerPhaseCount> queries{};
         bool pending = false;
         bool publishable = false;
+        bool budgetSample = false;
+        bool reuseBloom = false;
         int issuedPhases = 0;
+        const LogicalOutput *logicalOutput = nullptr;
+        std::chrono::steady_clock::time_point submittedAt;
         QString output;
         QString outputId;
     };
@@ -362,6 +403,7 @@ private:
     bool m_logVerbose = false;
     bool m_timerNeedsCleanup = false;
     std::array<GpuTimerFrame, kGpuTimerFrameCount> m_timerFrames;
+    QHash<const LogicalOutput *, std::array<baclickfx::OverlayCostEstimate, 2>> m_gpuCosts;
     int m_nextTimerFrame = 0;
     int m_activeTimerFrame = -1;
     int m_activeTimerPhase = -1;
@@ -376,7 +418,6 @@ private:
     QString m_gpuVendor;
     QString m_gpuRenderer;
     QString m_gpuVersion;
-    bool m_lastImportDirect = false;
 };
 
 /// FBO、VAO 和查询对象必须在创建它们的 EGL 上下文中使用和释放。
@@ -397,6 +438,7 @@ public:
     };
 
     ~GpuRendererCache();
+    Entry *existing() const;
     Entry *current(const RenderDevice *device = nullptr);
     void configure(baclickfx::defaults::LogLevel level, bool profiling);
     void invalidateOutput(const LogicalOutput *output);

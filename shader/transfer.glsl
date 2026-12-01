@@ -36,14 +36,18 @@ float tfEotf(float e)
     return 10000.0 * pow(max(ep - c1, 0.0) / max(c2 - c3 * ep, 1e-6), 1.0 / m1);
 }
 
+float linearToSrgb(float linear)
+{
+    return linear <= 0.0031308 ? linear * 12.92 : 1.055 * pow(linear, 1.0 / 2.4) - 0.055;
+}
+
 float tfInverseEotf(float nits)
 {
     float span = max(u_tfLum.y - u_tfLum.x, 1e-6);
     if (u_tfType == 1) {
         return clamp((nits - u_tfLum.x) / span, 0.0, 1.0);
     } else if (u_tfType == 0) {
-        float l = clamp((nits - u_tfLum.x) / span, 0.0, 1.0);
-        return l <= 0.0031308 ? l * 12.92 : 1.055 * pow(l, 1.0 / 2.4) - 0.055;
+        return linearToSrgb(clamp((nits - u_tfLum.x) / span, 0.0, 1.0));
     } else if (u_tfType == 3) {
         return pow(clamp((nits - u_tfLum.x) / span, 0.0, 1.0), 1.0 / 2.2);
     } else if (u_tfType == 4) {

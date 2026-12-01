@@ -18,6 +18,14 @@ target_include_directories(kwin_ba_click_fx_config PRIVATE
 
 ki18n_wrap_ui(kwin_ba_click_fx_config baclickfxconfig.ui)
 
+file(RELATIVE_PATH config_locale_dir
+    "${KDE_INSTALL_FULL_PLUGINDIR}/kwin/effects/configs"
+    "${KDE_INSTALL_FULL_LOCALEDIR}")
+target_compile_definitions(kwin_ba_click_fx_config PRIVATE
+    TRANSLATION_DOMAIN="kwin_ba_click_fx_config"
+    BA_CLICK_FX_CONFIG_LOCALE_DIR="${config_locale_dir}"
+)
+
 target_link_libraries(kwin_ba_click_fx_config PRIVATE
     Qt6::Core
     # 保存配置后通过 DBus 通知 KWin 热重载，避免依赖发行版特定的 qdbus 可执行文件。

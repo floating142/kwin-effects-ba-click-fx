@@ -8,6 +8,12 @@ project(kwin-effects-ba-click-fx VERSION 1.0.6 LANGUAGES CXX)
 option(BUILD_TESTING "Build the test suite" OFF)
 option(BA_CLICK_FX_BUILD_GPU_TESTS "Build the optional offscreen GPU regression suite" OFF)
 
+file(GLOB BA_CLICK_FX_SHADER_FILES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/shader/*.vert"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shader/*.frag"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shader/*.glsl"
+)
+
 # 根据源文件内容生成可复现的构建标识。install-local.sh 可通过 /Effects.debug
 # 查询该值，以判断 KWin 当前加载的插件是否与本次构建一致。相同源码始终生成相同
 # 标识，不依赖编译日期或时间。
@@ -15,9 +21,6 @@ file(GLOB_RECURSE BA_CLICK_FX_BUILD_ID_FILES CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/*.cpp"
     "${CMAKE_SOURCE_DIR}/src/*.h"
     "${CMAKE_SOURCE_DIR}/src/*.h.in"
-    "${CMAKE_SOURCE_DIR}/shader/*.vert"
-    "${CMAKE_SOURCE_DIR}/shader/*.frag"
-    "${CMAKE_SOURCE_DIR}/shader/*.glsl"
     "${CMAKE_SOURCE_DIR}/assets/*"
     "${CMAKE_SOURCE_DIR}/config/*.cpp"
     "${CMAKE_SOURCE_DIR}/config/*.h"
@@ -25,6 +28,8 @@ file(GLOB_RECURSE BA_CLICK_FX_BUILD_ID_FILES CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/metadata.json"
     "${CMAKE_SOURCE_DIR}/po/*.po"
 )
+list(APPEND BA_CLICK_FX_BUILD_ID_FILES ${BA_CLICK_FX_SHADER_FILES})
+list(SORT BA_CLICK_FX_BUILD_ID_FILES)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${BA_CLICK_FX_BUILD_ID_FILES})
 set(BA_CLICK_FX_BUILD_ID_MATERIAL "")
 foreach(path IN LISTS BA_CLICK_FX_BUILD_ID_FILES)
@@ -60,6 +65,15 @@ file(CONFIGURE OUTPUT kwin-build-version.txt CONTENT "${KWin_VERSION}\n" @ONLY)
 # 配置阶段输出目标版本，供文档与安装脚本核对。
 message(STATUS "针对 KWin ${KWin_VERSION} 构建（升级 KWin 后需重新编译本插件）")
 message(STATUS "BA Click FX build id: ${BA_CLICK_FX_BUILD_ID}")
+
+# Bundle the shaders and their includes with each renderer that uses them.
+function(ba_click_fx_add_shaders target)
+    qt_add_resources(${target} "ba_click_fx_shaders"
+        PREFIX "/kwin/effects/ba-click-fx/shader"
+        BASE "${PROJECT_SOURCE_DIR}/shader"
+        FILES ${BA_CLICK_FX_SHADER_FILES}
+    )
+endfunction()
 
 add_subdirectory(src)
 add_subdirectory(config)

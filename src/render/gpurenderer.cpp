@@ -14,7 +14,6 @@
 #include <core/rendertarget.h>
 #include <core/renderviewport.h>
 #include <opengl/eglcontext.h>
-#include <opengl/glplatform.h>
 #include <opengl/glshadermanager.h>
 
 #include <QFile>
@@ -38,7 +37,7 @@ bool s_logErrors = false;
 #define GPU_ERROR() if (!s_logErrors) {} else qCWarning(KWIN_BA_CLICK_FX_RENDERER) \
     << "event=error component=gpu_renderer"
 
-// 着色器源码安装在 shader/ 目录，并在初始化阶段读取和编译。
+// 着色器以内置资源随插件发布，并在初始化阶段编译。
 
 // 辉光参数来自 MXBloomSettings 和 Hidden/MXFinalBloom 编译产物。
 constexpr float kBloomThreshold = 1.0f;
@@ -56,7 +55,17 @@ const float kBloomIntensity = std::exp2(1.7f / 10.f) - 1.f;
 constexpr float kBloomClampMax = 3.9385e10f;
 // Color 为白色，但仍显式参与辉光染色公式。
 constexpr float kBloomColor[3] = {1.0f, 1.0f, 1.0f};
+constexpr double kBloomDownsampleOffset = 1.0; // source texels
+constexpr double kSampleCoordinateTolerance = 0.01; // source texels, for shader coordinate rounding
 constexpr auto kBloomRetryDelay = std::chrono::seconds(1);
+constexpr qsizetype kMaxParticleClearRects = 8;
+constexpr qint64 kPixelsPerExtraParticleClear = 64 * 1024;
+
+QRectF logicalTextureRect(const Rect &scaled, double scale)
+{
+    return QRectF(scaled.x() / scale, scaled.y() / scale,
+                  scaled.width() / scale, scaled.height() / scale);
+}
 
 void clearColorAttachment(GLFramebuffer *fbo)
 {
@@ -78,7 +87,7 @@ Rect alignedLogicalRect(const QRectF &rect)
 }
 
 Region mapGlobalRegionToTexture(const Region &globalRegion, const QRectF &outputRect,
-                                const QSize &textureSize, int haloTexels = 0)
+                                const QSize &textureSize)
 {
     if (globalRegion.isEmpty() || outputRect.isEmpty() || textureSize.isEmpty()) {
         return Region();
@@ -89,17 +98,13 @@ Region mapGlobalRegionToTexture(const Region &globalRegion, const QRectF &output
     mapped.reserve(clipped.rects().size());
     for (const Rect &r : clipped.rects()) {
         int left = int(std::floor((double(r.left()) - outputRect.x())
-                                  / outputRect.width() * textureSize.width()))
-            - haloTexels;
+                                  / outputRect.width() * textureSize.width()));
         int right = int(std::ceil((double(r.right()) - outputRect.x())
-                                  / outputRect.width() * textureSize.width()))
-            + haloTexels;
+                                  / outputRect.width() * textureSize.width()));
         int top = int(std::floor((double(r.top()) - outputRect.y())
-                                 / outputRect.height() * textureSize.height()))
-            - haloTexels;
+                                 / outputRect.height() * textureSize.height()));
         int bottom = int(std::ceil((double(r.bottom()) - outputRect.y())
-                                   / outputRect.height() * textureSize.height()))
-            + haloTexels;
+                                   / outputRect.height() * textureSize.height()));
 
         left = std::clamp(left, 0, textureSize.width());
         right = std::clamp(right, 0, textureSize.width());
@@ -156,38 +161,83 @@ private:
     double m_scale;
 };
 
+// In source texel coordinates a destination pixel is sampled at
+// (j + 0.5) * sourceSize / destinationSize - 0.5, plus the kernel offsets.
+// A bilinear sample can reach one texel on either side of that position.
+// Map the affected interval back to destination pixel centers, including the
+// endpoints and a small allowance for floating-point texture coordinates.
+struct TextureRegionMapping
+{
+    QSize destination;
+    double scaleX;
+    double scaleY;
+    double support;
+
+    Rect map(const Rect &rect) const
+    {
+        if (rect.isEmpty()) {
+            return {};
+        }
+        const int left = std::max(0, int(std::ceil((rect.left() - support) * scaleX - 0.5)));
+        const int top = std::max(0, int(std::ceil((rect.top() - support) * scaleY - 0.5)));
+        const int right = std::min(destination.width(), int(std::floor((rect.right() + support) * scaleX - 0.5)) + 1);
+        const int bottom = std::min(destination.height(), int(std::floor((rect.bottom() + support) * scaleY - 0.5)) + 1);
+        return Rect(left, top, std::max(0, right - left), std::max(0, bottom - top));
+    }
+};
+
+TextureRegionMapping textureRegionMapping(const QSize &sourceSize, const QSize &destinationSize,
+                                          double tapOffset)
+{
+    return {destinationSize,
+            double(destinationSize.width()) / sourceSize.width(),
+            double(destinationSize.height()) / sourceSize.height(),
+            tapOffset + 0.5 + kSampleCoordinateTolerance};
+}
+
 Region mapTextureRegion(const Region &sourceRegion, const QSize &sourceSize,
-                        const QSize &destinationSize, int haloTexels)
+                        const QSize &destinationSize, double tapOffset)
 {
     if (sourceRegion.isEmpty() || sourceSize.isEmpty() || destinationSize.isEmpty()) {
-        return Region();
+        return {};
     }
 
+    const auto mapping = textureRegionMapping(sourceSize, destinationSize, tapOffset);
     QList<Rect> mapped;
     mapped.reserve(sourceRegion.rects().size());
     for (const Rect &r : sourceRegion.rects()) {
-        int left = int(std::floor(double(r.left()) * destinationSize.width()
-                                  / sourceSize.width()))
-            - haloTexels;
-        int right = int(std::ceil(double(r.right()) * destinationSize.width()
-                                  / sourceSize.width()))
-            + haloTexels;
-        int top = int(std::floor(double(r.top()) * destinationSize.height()
-                                 / sourceSize.height()))
-            - haloTexels;
-        int bottom = int(std::ceil(double(r.bottom()) * destinationSize.height()
-                                   / sourceSize.height()))
-            + haloTexels;
-
-        left = std::clamp(left, 0, destinationSize.width());
-        right = std::clamp(right, 0, destinationSize.width());
-        top = std::clamp(top, 0, destinationSize.height());
-        bottom = std::clamp(bottom, 0, destinationSize.height());
-        if (left < right && top < bottom) {
-            mapped.append(Rect(left, top, right - left, bottom - top));
+        const Rect pixels = mapping.map(r);
+        if (!pixels.isEmpty()) {
+            mapped.append(pixels);
         }
     }
     return Region::fromUnsortedRects(mapped);
+}
+
+// Reverse the first pass: find every HDR texel a prefilter write may read.
+Region bloomPrefilterInputs(const Region &writes, const QSize &prefilterSize, const QSize &sceneSize)
+{
+    if (writes.isEmpty()) {
+        return {};
+    }
+    const double sx = double(sceneSize.width()) / prefilterSize.width();
+    const double sy = double(sceneSize.height()) / prefilterSize.height();
+    constexpr double offset = kBloomDownsampleOffset + kSampleCoordinateTolerance;
+    const auto lower = [offset](int edge, double scale) {
+        return int(std::floor((edge + 0.5) * scale - 0.5 - offset));
+    };
+    const auto upper = [offset](int edge, double scale) {
+        return int(std::ceil((edge - 0.5) * scale - 0.5 + offset)) + 1;
+    };
+    const Rect bounds(QPoint(), sceneSize);
+    QList<Rect> inputs;
+    inputs.reserve(writes.rects().size());
+    for (const Rect &r : writes.rects()) {
+        const Rect rect(QPoint(lower(r.left(), sx), lower(r.top(), sy)),
+                        QPoint(upper(r.right(), sx), upper(r.bottom(), sy)));
+        inputs.append(rect.intersected(bounds));
+    }
+    return Region::fromUnsortedRects(inputs);
 }
 
 void textureRegionQuads(const Region &region, const QSize &size,
@@ -224,25 +274,12 @@ QString locateAsset(const char *name)
                                       + QLatin1String(name));
 }
 
-// 从标准数据目录定位已安装的着色器文件。
-QString locateShader(const char *name)
-{
-    return QStandardPaths::locate(QStandardPaths::GenericDataLocation,
-                                  QStringLiteral("kwin/effects/ba-click-fx/shader/")
-                                      + QLatin1String(name));
-}
-
 QByteArray readShaderSource(const char *name)
 {
-    const QString path = locateShader(name);
-    if (path.isEmpty()) {
-        GPU_ERROR() << "code=shader_missing" << "name=" << name;
-        return {};
-    }
-
-    QFile file(path);
+    // Use the shader from this build even when an older version exists in XDG_DATA_HOME.
+    QFile file(QStringLiteral(":/kwin/effects/ba-click-fx/shader/") + QLatin1String(name));
     if (!file.open(QIODevice::ReadOnly)) {
-        GPU_ERROR() << "code=shader_read_failed" << "path=" << path << file.errorString();
+        GPU_ERROR() << "code=shader_read_failed" << "path=" << file.fileName() << file.errorString();
         return {};
     }
     return file.readAll();
@@ -268,7 +305,6 @@ GPURenderer::~GPURenderer()
             set.vao = 0;
         }
     };
-    deleteVertexArray(m_shaderBackground);
     deleteVertexArray(m_shaderAlphablendAdd);
     deleteVertexArray(m_shaderDissolve);
     deleteVertexArray(m_shaderAdditive);
@@ -322,14 +358,13 @@ bool GPURenderer::initialize()
         return false;
     }
 
-    // 编译背景导入、三个粒子和最终合成着色器。
-    m_shaderBackground = loadShader("particle.vert", "background.frag");
+    // 编译三个粒子和最终合成着色器。
     m_shaderAlphablendAdd = loadShader("particle.vert", "alphablend_add.frag");
     m_shaderDissolve = loadShader("particle.vert", "dissolve.frag");
     m_shaderAdditive = loadShader("particle.vert", "additive.frag");
     m_shaderComposite = loadShader("particle.vert", "composite.frag");
 
-    if (!m_shaderBackground || !m_shaderAlphablendAdd || !m_shaderDissolve || !m_shaderAdditive
+    if (!m_shaderAlphablendAdd || !m_shaderDissolve || !m_shaderAdditive
         || !m_shaderComposite) {
         GPU_ERROR() << "code=shader_init_failed";
         return false;
@@ -350,8 +385,7 @@ bool GPURenderer::initialize()
         return false;
     }
 
-    if (!initializeVertexArray(m_shaderBackground)
-        || !initializeVertexArray(m_shaderAlphablendAdd)
+    if (!initializeVertexArray(m_shaderAlphablendAdd)
         || !initializeVertexArray(m_shaderDissolve)
         || !initializeVertexArray(m_shaderAdditive)
         || !initializeVertexArray(m_shaderComposite)) {
@@ -399,12 +433,18 @@ QString GPURenderer::diagnosticStatus() const
                            .arg(target->devicePx.height())
                            .arg(target->scale, 0, 'f', 2)
                            .arg(target->bloomLevels.size())
-                       + QStringLiteral(":hdr=%1x%2:bg=%3x%4:bloom_sizes=%5")
+                       + QStringLiteral(":hdr=%1x%2:bg=%3x%4:bloom_sizes=%5:import_px=%6")
                              .arg(target->hdrTexture ? target->devicePx.width() : 0)
                              .arg(target->hdrTexture ? target->devicePx.height() : 0)
                              .arg(target->bgTexture ? target->devicePx.width() : 0)
                              .arg(target->bgTexture ? target->devicePx.height() : 0)
-                             .arg(bloomSizes.join(QLatin1Char('|'))));
+                             .arg(bloomSizes.join(QLatin1Char('|')))
+                             .arg(target->lastImportPixels)
+                       + QStringLiteral(":prefilter_px=%1:import_px_total=%2:bloom_local=%3:bloom_reuse=%4")
+                             .arg(target->lastPrefilterPixels).arg(target->totalImportPixels)
+                             .arg(target->bloomLocalUpdates).arg(target->bloomReuses)
+                       + QStringLiteral(":clear_px=%1:clear_rects=%2")
+                             .arg(target->lastParticleClearPixels).arg(target->lastParticleClearRects));
     }
     return QStringLiteral("gpu_vendor=\"%1\" gpu_renderer=\"%2\" gpu_version=\"%3\" "
                           "textures_ready=%4 shaders_ready=%5 import_mode=%6 targets=\"%7\"")
@@ -412,21 +452,20 @@ QString GPURenderer::diagnosticStatus() const
         .arg(m_gpuRenderer.isEmpty() ? QStringLiteral("uninitialized") : m_gpuRenderer)
         .arg(m_gpuVersion.isEmpty() ? QStringLiteral("uninitialized") : m_gpuVersion)
         .arg(bool(m_texCircle && m_texGradRing3 && m_texTriangle && m_texTrail))
-        .arg(bool(m_shaderBackground && m_shaderAlphablendAdd && m_shaderDissolve
+        .arg(bool(m_shaderAlphablendAdd && m_shaderDissolve
                   && m_shaderAdditive && m_shaderComposite && m_shaderBloomPrefilter
                   && m_shaderBloomDownsample && m_shaderBloomUpsample))
-        .arg(m_lastImportDirect ? QStringLiteral("direct") : QStringLiteral("blit"))
+        .arg(m_frameWithoutBackground ? QStringLiteral("none") : QStringLiteral("blit"))
         .arg(outputs.join(QLatin1Char(',')));
 }
 
 GPURenderer::ShaderSet GPURenderer::loadShader(const char *vertexFile, const char *fragmentFile)
 {
-    const QByteArray vertexSource = readShaderSource(vertexFile);
+    QByteArray vertexSource = readShaderSource(vertexFile);
     QByteArray fragmentSource = readShaderSource(fragmentFile);
     if (vertexSource.isEmpty() || fragmentSource.isEmpty()) {
         return {};
     }
-
     static const QByteArray includeDirective = QByteArrayLiteral("#include \"transfer.glsl\"");
     if (fragmentSource.contains(includeDirective)) {
         const QByteArray transferSource = readShaderSource("transfer.glsl");
@@ -440,7 +479,7 @@ GPURenderer::ShaderSet GPURenderer::loadShader(const char *vertexFile, const cha
     set.shader = ShaderManager::instance()->loadShaderFromCode(vertexSource, fragmentSource);
 
     // 附加逻辑名称便于区分失败阶段；详细 GLSL 日志由 KWin 的 kwin_opengl 分类输出。
-    if (!set.shader) {
+    if (!set) {
         GPU_ERROR() << "code=shader_compile_failed" << "vertex=" << vertexFile
                     << "fragment=" << fragmentFile;
         return {};
@@ -448,16 +487,19 @@ GPURenderer::ShaderSet GPURenderer::loadShader(const char *vertexFile, const cha
 
     // 顶点属性位置只能在链接后查询。被驱动优化掉的属性返回 -1，
     // setVertexLayout() 会跳过对应槽位。
-    set.positionLocation = set.shader->attributeLocation("position");
-    set.texcoordLocation = set.shader->attributeLocation("texcoord");
-    set.colorLocation = set.shader->attributeLocation("color");
-    set.custom0Location = set.shader->attributeLocation("custom0");
+    const auto attribute = [&set](const char *name) {
+        return set.shader->attributeLocation(name);
+    };
+    set.positionLocation = attribute("position");
+    set.texcoordLocation = attribute("texcoord");
+    set.colorLocation = attribute("color");
+    set.custom0Location = attribute("custom0");
     return set;
 }
 
 bool GPURenderer::initializeVertexArray(ShaderSet &set)
 {
-    Q_ASSERT(set.shader);
+    Q_ASSERT(set);
     Q_ASSERT(m_vbo);
 
     GLint previousVao = 0;
@@ -506,6 +548,12 @@ std::unique_ptr<GLTexture> GPURenderer::loadTexture(const char *assetName, GLenu
 
 bool GPURenderer::invalidateOutput(const LogicalOutput *output)
 {
+    m_gpuCosts.remove(output);
+    for (auto &frame : m_timerFrames) {
+        if (frame.logicalOutput == output) {
+            frame.publishable = false;
+        }
+    }
     for (const auto &targets : m_outputs) {
         if (targets->output == output && !targets->invalidated) {
             targets->invalidated = true;
@@ -513,6 +561,39 @@ bool GPURenderer::invalidateOutput(const LogicalOutput *output)
         }
     }
     return false;
+}
+
+GPURenderer::OutputTargets::~OutputTargets()
+{
+    if (overlayFence && EglContext::currentContext()) {
+        glDeleteSync(overlayFence);
+    }
+}
+
+bool GPURenderer::overlayPending(const LogicalOutput *output, std::chrono::steady_clock::time_point now)
+{
+    for (const auto &targets : m_outputs) {
+        // Avoid stacking work for the same output. Also yield to late work on
+        // another output when both outputs share this EGL context.
+        if (!targets->overlayFence || (targets->output != output && now < targets->overlayDeadline)) {
+            continue;
+        }
+        if (glClientWaitSync(targets->overlayFence, 0, 0) == GL_TIMEOUT_EXPIRED) {
+            return true;
+        }
+        glDeleteSync(targets->overlayFence);
+        targets->overlayFence = nullptr;
+    }
+    return false;
+}
+
+void GPURenderer::markOverlaySubmitted(std::chrono::steady_clock::time_point deadline)
+{
+    Q_ASSERT(m_current);
+    if (!m_current->overlayFence && EglContext::currentContext()->haveSyncFences()) {
+        m_current->overlayFence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        m_current->overlayDeadline = deadline;
+    }
 }
 
 void GPURenderer::releaseInvalidatedTargets()
@@ -531,8 +612,14 @@ void GPURenderer::releaseInvalidatedTargets()
 bool GPURenderer::prepareTargets(const RenderTarget &renderTarget, const RenderViewport &viewport,
                                  const LogicalOutput *output)
 {
-    m_current = nullptr;
     releaseInvalidatedTargets();
+    return selectTargets(renderTarget, viewport, output, true);
+}
+
+bool GPURenderer::selectTargets(const RenderTarget &renderTarget, const RenderViewport &viewport,
+                                const LogicalOutput *output, bool allowAllocation)
+{
+    m_current = nullptr;
     // 显式按分量转换 KWin::RectF，后续几何计算统一使用 QRectF 的边界语义。
     const RectF rr = viewport.renderRect();
     const QRectF outputRect(rr.x(), rr.y(), rr.width(), rr.height());
@@ -555,21 +642,25 @@ bool GPURenderer::prepareTargets(const RenderTarget &renderTarget, const RenderV
     });
     if (cached != m_outputs.end()) {
         const auto &t = *cached;
-        if (t->renderRect == outputRect && qFuzzyCompare(t->scale, scale)
+        if (!t->invalidated && t->renderRect == outputRect && qFuzzyCompare(t->scale, scale)
             && t->devicePx == devicePx
             && t->renderTargetDevicePx == renderTargetDevicePx
             && t->transformKind == transformKind) {
             m_current = t.get();
             return true;
         }
+    }
+    if (!allowAllocation) {
+        return false;
+    }
+    if (cached != m_outputs.end()) {
         m_outputs.erase(cached);
     }
 
     auto targets = std::make_unique<OutputTargets>();
     targets->output = output;
     targets->renderRect = outputRect;
-    targets->textureRect = QRectF(sr.x() / scale, sr.y() / scale,
-                                  sr.width() / scale, sr.height() / scale);
+    targets->textureRect = logicalTextureRect(sr, scale);
     targets->scale = scale;
     targets->devicePx = devicePx;
     targets->renderTargetDevicePx = renderTargetDevicePx;
@@ -617,8 +708,55 @@ double GPURenderer::bloomReachPx(const QSize &devicePx, double scale)
     return baclickfx::bloomReachPx(devicePx, scale);
 }
 
+Region GPURenderer::bloomCompositeRegion(const Region &source, const RectF &viewport,
+                                         double scale, const QSize &devicePx)
+{
+    const QSize baseSize = baclickfx::bloomBaseSize(devicePx);
+    if (source.isEmpty() || baseSize.isEmpty() || scale <= 0) {
+        return {};
+    }
+    const QRectF grid = logicalTextureRect(viewport.scaled(scale).rounded(), scale);
+    const Region pixels = mapGlobalRegionToTexture(source, grid, devicePx);
+    const auto params = baclickfx::bloomPyramidParams(baseSize);
+    const double upsampleOffset = params.sampleScale * 0.5;
+    std::array<TextureRegionMapping, baclickfx::kBloomMaxLevels> down{};
+    std::array<TextureRegionMapping, baclickfx::kBloomMaxLevels> up{};
+    QSize size = devicePx;
+    QSize next = baseSize;
+    for (int i = 0; i < params.iterations; ++i) {
+        down[i] = textureRegionMapping(size, next, kBloomDownsampleOffset);
+        up[i] = textureRegionMapping(next, size, upsampleOffset);
+        size = next;
+        next = baclickfx::nextBloomLevelSize(size);
+    }
+
+    QList<Rect> logical;
+    logical.reserve(pixels.rects().size());
+    const double sx = grid.width() / devicePx.width();
+    const double sy = grid.height() / devicePx.height();
+    // Rectangles are independent. Merge their projected support only once
+    // so that planning KWin's damage doesn't allocate a Region at each level.
+    for (const Rect &sourceRect : pixels.rects()) {
+        std::array<Rect, baclickfx::kBloomMaxLevels> levelBounds;
+        Rect bounds = sourceRect;
+        for (int i = 0; i < params.iterations; ++i) {
+            bounds = down[i].map(bounds);
+            levelBounds[i] = bounds;
+        }
+        for (int i = params.iterations - 1; i > 0; --i) {
+            bounds = up[i].map(bounds).united(levelBounds[i - 1]);
+        }
+        bounds = up[0].map(bounds).united(sourceRect);
+        const QRectF mapped(grid.x() + bounds.x() * sx, grid.y() + bounds.y() * sy,
+                            bounds.width() * sx, bounds.height() * sy);
+        logical.append(alignedLogicalRect(mapped).grownBy(QMargins(1, 1, 1, 1)));
+    }
+    return Region::fromUnsortedRects(logical);
+}
+
 bool GPURenderer::prepareBloomPyramid(OutputTargets &targets)
 {
+    m_frameAllocatedTargets = true;
     // 级数和上采样尺度由第 0 级尺寸及 Diffusion 按 PPv2 公式确定。
     QSize s = baclickfx::bloomBaseSize(targets.devicePx);
     const baclickfx::BloomPyramidParams params = baclickfx::bloomPyramidParams(s);
@@ -659,8 +797,7 @@ bool GPURenderer::prepareBloomPyramid(OutputTargets &targets)
         }
 
         levels.push_back(std::move(level));
-        s = QSize(s.width() >= 4 ? s.width() / 2 : 1,
-                  s.height() >= 4 ? s.height() / 2 : 1);
+        s = baclickfx::nextBloomLevelSize(s);
     }
 
     // beginFrame() 已关闭裁剪。清零未覆盖的像素，保证首次局部更新可安全采样。
@@ -716,12 +853,17 @@ void GPURenderer::collectGpuTimings()
         }
 
         std::array<double, kGpuTimerPhaseCount> phaseMs{};
+        std::chrono::nanoseconds total{};
         for (int phase = 0; phase < frame.issuedPhases; phase++) {
             GLuint64 ns = 0;
             glGetQueryObjectui64v(frame.queries[phase], GL_QUERY_RESULT, &ns);
+            total += std::chrono::nanoseconds(ns);
             phaseMs[phase] = double(ns) / 1.0e6;
         }
 
+        if (frame.publishable && frame.budgetSample) {
+            m_gpuCosts[frame.logicalOutput][frame.reuseBloom].sample(frame.submittedAt, total);
+        }
         if (frame.publishable && frame.issuedPhases == kGpuTimerPhaseCount) {
             m_lastGpuImportMs = phaseMs[int(GpuTimerPhase::Import)];
             m_lastGpuParticleMs = phaseMs[int(GpuTimerPhase::Particle)];
@@ -740,15 +882,23 @@ void GPURenderer::collectGpuTimings()
     }
 }
 
+std::chrono::nanoseconds GPURenderer::recentGpuCost(const LogicalOutput *output, bool reuseBloom,
+                                                   std::chrono::steady_clock::time_point now)
+{
+    collectGpuTimings();
+    const auto it = m_gpuCosts.constFind(output);
+    return it == m_gpuCosts.cend() ? std::chrono::nanoseconds{} : (*it)[reuseBloom].recent(now);
+}
+
 void GPURenderer::beginGpuTimingFrame()
 {
-    if (!m_profiling || !EglContext::currentContext()->supportsTimerQueries()) {
+    if (!EglContext::currentContext()->supportsTimerQueries()) {
         return;
     }
 
     for (GpuTimerFrame &frame : m_timerFrames) {
         if (!frame.queries[0]) {
-            glGenQueries(kGpuTimerPhaseCount, frame.queries.data());
+            glGenQueries(m_profiling ? kGpuTimerPhaseCount : 1, frame.queries.data());
         }
     }
     collectGpuTimings();
@@ -769,11 +919,15 @@ void GPURenderer::beginGpuTimingFrame()
     frame.pending = true;
     frame.publishable = true;
     frame.issuedPhases = 0;
-    frame.output = QStringLiteral("%1x%2@%3")
-        .arg(m_current->devicePx.width())
-        .arg(m_current->devicePx.height())
-        .arg(m_current->scale, 0, 'f', 2);
-    frame.outputId = statsOutputId(m_current->output, m_current->renderRect.topLeft());
+    frame.logicalOutput = m_current->output;
+    frame.reuseBloom = m_frameReusesBloom;
+    if (m_profiling) {
+        frame.output = QStringLiteral("%1x%2@%3")
+            .arg(m_current->devicePx.width())
+            .arg(m_current->devicePx.height())
+            .arg(m_current->scale, 0, 'f', 2);
+        frame.outputId = statsOutputId(m_current->output, m_current->renderRect.topLeft());
+    }
     m_activeTimerFrame = slot;
     m_activeTimerPhase = -1;
     m_nextTimerFrame = (slot + 1) % kGpuTimerFrameCount;
@@ -804,8 +958,10 @@ void GPURenderer::endGpuTimerPhase()
 
 void GPURenderer::switchGpuTimerPhase(GpuTimerPhase phase)
 {
-    endGpuTimerPhase();
-    beginGpuTimerPhase(phase);
+    if (m_profiling) {
+        endGpuTimerPhase();
+        beginGpuTimerPhase(phase);
+    }
 }
 
 void GPURenderer::finishGpuTimingFrame(bool publishable)
@@ -815,30 +971,32 @@ void GPURenderer::finishGpuTimingFrame(bool publishable)
     }
     endGpuTimerPhase();
     GpuTimerFrame &frame = m_timerFrames[m_activeTimerFrame];
-    frame.publishable = publishable && frame.issuedPhases == kGpuTimerPhaseCount;
+    frame.publishable = publishable && frame.issuedPhases == (m_profiling ? kGpuTimerPhaseCount : 1);
+    frame.budgetSample = !m_frameAllocatedTargets;
+    frame.submittedAt = std::chrono::steady_clock::now();
     m_activeTimerFrame = -1;
     m_activeTimerPhase = -1;
 }
 
-void GPURenderer::setColorSpaceUniforms(GLShader *shader, const RenderTarget &renderTarget, bool toWorkingSpace)
+void GPURenderer::setColorSpaceUniforms(const ShaderSet &shader, const RenderTarget &renderTarget, bool toWorkingSpace)
 {
     // KWin 的颜色空间统一变量仅适用于 ShaderManager::generateShader() 生成的程序。
     // 本项目直接加载 GLSL 源码，因此显式传入所需的传递函数参数。
     const ColorDescription &cd = *renderTarget.colorDescription();
     const TransferFunction tf = cd.transferFunction();
 
-    shader->setUniform("u_tfType", int(tf.type));
+    shader.get()->setUniform("u_tfType", int(tf.type));
     // 第三个分量为参考白亮度，用于将绝对亮度归一化为 1.0 表示参考白。
-    shader->setUniform("u_tfLum",
+    shader.get()->setUniform("u_tfLum",
                        QVector3D(float(tf.minLuminance), float(tf.maxLuminance),
                                  float(cd.referenceLuminance())));
     // BT.1886 参数始终初始化；其他传递函数不会执行对应分支。
-    shader->setUniform("u_tfBt1886", QVector2D(float(tf.bt1886A()), float(tf.bt1886B())));
+    shader.get()->setUniform("u_tfBt1886", QVector2D(float(tf.bt1886A()), float(tf.bt1886B())));
 #ifndef BA_CLICK_FX_KWIN_LEGACY_PAINTSCREEN
     if (tf.type == TransferFunction::HLG) {
         const double gamma = 1.2 + 0.42 * std::log10(tf.maxLuminance / 1000.0);
         const double alpha = std::pow(tf.maxLuminance, 1.0 - gamma);
-        shader->setUniform("u_tfHlg", QVector3D(float(gamma), float(alpha), float(tf.hlgBeta())));
+        shader.get()->setUniform("u_tfHlg", QVector3D(float(gamma), float(alpha), float(tf.hlgBeta())));
     }
 #endif
     QMatrix4x4 colorMatrix; // BT.709 输出保持严格单位矩阵。
@@ -847,7 +1005,7 @@ void GPURenderer::setColorSpaceUniforms(GLShader *shader, const RenderTarget &re
             ? cd.containerColorimetry().relativeColorimetricTo(Colorimetry::BT709)
             : Colorimetry::BT709.relativeColorimetricTo(cd.containerColorimetry());
     }
-    shader->setUniform("u_colorMatrix", colorMatrix);
+    shader.get()->setUniform("u_colorMatrix", colorMatrix);
 }
 
 QString GPURenderer::statsOutputId(const LogicalOutput *output, const QPointF &viewportOrigin)
@@ -859,18 +1017,8 @@ QString GPURenderer::statsOutputId(const LogicalOutput *output, const QPointF &v
     return QStringLiteral("viewport@%1,%2").arg(viewportOrigin.x()).arg(viewportOrigin.y());
 }
 
-bool GPURenderer::desktopCanContributeBloom(const ColorDescription &color)
+bool GPURenderer::bloomColorChanged(const ColorDescription &color) const
 {
-    // 饱和广色域颜色转换到线性 BT.709 时，分量可能超过参考白，即使输出是 SDR。
-    return color.containerColorimetry() != Colorimetry::BT709
-        || color.transferFunction().maxLuminance > color.referenceLuminance() * 1.0001;
-}
-
-bool GPURenderer::needsFullBloomRefresh(const ColorDescription &color) const
-{
-    if (desktopCanContributeBloom(color)) {
-        return true;
-    }
     const auto &previous = m_current->previousBloomColor;
     if (!previous || previous.get() == &color) {
         return false;
@@ -889,6 +1037,7 @@ bool GPURenderer::prepareBackgroundTargets()
         return true;
     }
 
+    m_frameAllocatedTargets = true;
     auto texture = baclickfx::allocateTexture(GL_RGBA16F, m_current->devicePx);
     if (!texture || texture->isNull()) {
         GPU_ERROR() << "code=background_texture_alloc_failed" << m_current->devicePx;
@@ -908,9 +1057,30 @@ bool GPURenderer::prepareBackgroundTargets()
 }
 
 bool GPURenderer::beginFrame(const RenderTarget &renderTarget, const RenderViewport &viewport,
-                             const Region &requestedImportRegion)
+                             const Region &compositeRegion, const Region &bloomSourceRegion,
+                             const Region &postBloomRegion, const Region *deviceDamage,
+                             bool reuseBloom, bool skipBackground)
 {
     Q_ASSERT(m_current); // prepareTargets() 必须先成功。
+    const Rect output = alignedLogicalRect(m_current->renderRect);
+    const QSize sceneSize = m_current->devicePx;
+    const OutputPixelGrid pixelGrid(viewport, sceneSize);
+    const bool modeChanged = m_current->withoutBackground != skipBackground;
+    m_frameWithoutBackground = skipBackground;
+    const auto &color = *renderTarget.colorDescription();
+    m_frameReusesBloom = reuseBloom && !modeChanged && (skipBackground || !bloomColorChanged(color));
+    m_frameCompositePixels = pixelGrid.map(compositeRegion.intersected(output));
+    if (deviceDamage) {
+        const QPoint offset = viewport.renderOffset();
+        m_frameCompositePixels &= deviceDamage->translated(-offset.x(), -offset.y());
+        if (m_frameCompositePixels.isEmpty()) {
+            return false;
+        }
+    }
+
+    // 资源分配是首次绘制或输出重建的成本，帧预算应从后续的绘制耗时取样。
+    m_frameAllocatedTargets = m_current->firstFrame;
+    m_current->firstFrame = false;
 
     // 粒子图层和最终合成会修改混合、视口与裁剪状态，入口值必须完整保存并在
     // endFrame() 中恢复。
@@ -958,45 +1128,51 @@ bool GPURenderer::beginFrame(const RenderTarget &renderTarget, const RenderViewp
     // 四个计时阶段连续提交，结果异步读取，不等待 GPU。
     beginGpuTimingFrame();
 
-    // ── 第 1 步：导入桌面背景 ────────────────────────────────────────────────
-    //
-    // 对齐 Unity UIRenderPass 的第一条命令：
-    //     commandBuffer.Blit(cameraTarget, UiRenderTargetId)
-    // Ring 和 Dissolve 的混合公式依赖真实目标颜色，因此粒子必须绘制在已导入的桌面
-    // 背景上，而不是透明黑色上。
-    //
-    // 背景先复制到 bgTexture，再由着色器解码到 hdrFbo；帧缓冲复制无法执行颜色
-    // 传递函数解码。
+    // Capture the desktop separately so the final shader can blend
+    // without sampling the attachment it writes.
     const QRectF &outRect = m_current->renderRect;
+    Region importPixels;
+    Region particlePixels;
+    m_frameBloomPrefilter = {};
+    if (!m_frameReusesBloom) {
+        const Region bloomSource = bloomSourceRegion.intersected(output);
+        particlePixels = mapTextureRegion(pixelGrid.map(
+            bloomSource.united(postBloomRegion.intersected(output))), sceneSize, sceneSize, 0.0);
 
-    // 普通 BT.709 SDR 可仅导入调用方请求的区域。HDR 或广色域桌面可能贡献辉光，
-    // 辉光预筛选需要完整输出。
-    // 色彩切换后的首帧同样需要完整输入，以重算该输出的辉光。
-    Region importRegion = needsFullBloomRefresh(*renderTarget.colorDescription())
-        ? Region(alignedLogicalRect(outRect))
-        : requestedImportRegion.intersected(alignedLogicalRect(outRect));
-
-    // 合并上一次合成区域，以清除跨非活动时段保留在私有场景纹理中的旧亮源。
-    importRegion += m_current->previousCompositeRegion.intersected(alignedLogicalRect(outRect));
+        // The shader samples the desktop only when its particle taps are nonzero.
+        // Re-evaluate every current source against this frame's desktop and clear
+        // the old source footprint, even when the whole desktop has repainted.
+        const QSize prefilterSize = baclickfx::bloomBaseSize(sceneSize);
+        const Region sourcePixels = mapGlobalRegionToTexture(bloomSource, m_current->textureRect, sceneSize);
+        m_frameActiveBloomPrefilter = mapTextureRegion(sourcePixels, sceneSize, prefilterSize,
+                                                      kBloomDownsampleOffset);
+        m_frameBloomPrefilter = m_frameActiveBloomPrefilter.united(m_current->previousBloomPrefilter);
+        if (!skipBackground) {
+            importPixels = bloomPrefilterInputs(m_frameActiveBloomPrefilter, prefilterSize, sceneSize);
+        }
+    }
+    if (!skipBackground) {
+        // Even when the effect layer is reused, these desktop pixels can change.
+        importPixels += m_frameCompositePixels;
+    }
+    qint64 importArea = 0;
+    for (const Rect &r : importPixels.rects()) {
+        importArea += qint64(r.width()) * r.height();
+    }
 
     // 区域和颜色空间判据计算完成后再开始 GPU 查询，避免计入 CPU 区域运算。
     beginGpuTimerPhase(GpuTimerPhase::Import);
 
-    GLTexture *sourceTexture = renderTarget.texture();
-    const bool directImport = sourceTexture && !sourceTexture->isNull()
-        && sourceTexture->target() == GL_TEXTURE_2D && !sourceTexture->size().isEmpty();
-    m_lastImportDirect = directImport;
-
-    if (!directImport && !prepareBackgroundTargets()) {
+    if (!importPixels.isEmpty() && !prepareBackgroundTargets()) {
         finishGpuTimingFrame(false);
         restoreVertexState();
         restoreBlendState();
         return false;
     }
 
-    const OutputPixelGrid pixelGrid(viewport, m_current->devicePx);
-    const Region importPixels = pixelGrid.map(importRegion);
-    if (!directImport) {
+    if (!importPixels.isEmpty()) {
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_BLEND);
         // 使用已经对齐的设备像素做一对一复制，避免从逻辑坐标再次取整。
         const RenderViewport copyViewport(
             RectF(0, 0, m_current->devicePx.width(), m_current->devicePx.height()),
@@ -1029,6 +1205,43 @@ bool GPURenderer::beginFrame(const RenderTarget &renderTarget, const RenderViewp
     // 显式设置私有帧缓冲视口，不依赖 pushFramebuffer() 修改视口。
     glViewport(0, 0, m_current->devicePx.width(), m_current->devicePx.height());
 
+    m_current->lastParticleClearPixels = 0;
+    m_current->lastParticleClearRects = 0;
+    if (!m_frameReusesBloom) {
+        // The texture starts clear. After each draw only the previous particle
+        // footprint can contain data, even if the new particles are far away.
+        const Region clearPixels = std::move(m_current->previousParticlePixels);
+        m_current->previousParticlePixels = std::move(particlePixels);
+        if (!clearPixels.isEmpty()) {
+            const Rect bounds = clearPixels.boundingRect();
+            const auto exact = clearPixels.rects();
+            QSpan<const Rect> clears(&bounds, 1);
+            qint64 clearArea = qint64(bounds.width()) * bounds.height();
+            const qint64 minSavings = (exact.size() - 1) * kPixelsPerExtraParticleClear;
+            if (exact.size() > 1 && exact.size() <= kMaxParticleClearRects && clearArea > minSavings) {
+                qint64 exactArea = 0;
+                for (const Rect &rect : exact) {
+                    exactArea += qint64(rect.width()) * rect.height();
+                }
+                // Keep one GPU command for compact or highly fragmented footprints.
+                if (clearArea - exactArea >= minSavings) {
+                    clears = exact;
+                    clearArea = exactArea;
+                }
+            }
+            m_current->lastParticleClearPixels = clearArea;
+            m_current->lastParticleClearRects = clears.size();
+            glEnable(GL_SCISSOR_TEST);
+            static constexpr GLfloat transparent[4] = {};
+            for (const Rect &rect : clears) {
+                glScissor(rect.x(), sceneSize.height() - rect.bottom(), rect.width(), rect.height());
+                glClearBufferfv(GL_COLOR, 0, transparent);
+            }
+            glDisable(GL_SCISSOR_TEST);
+        }
+    }
+    m_current->withoutBackground = skipBackground;
+
     // 投影矩阵将输出局部逻辑坐标映射到标准化设备坐标。交换 bottom/top 使 y 轴
     // 向下，与 Qt 坐标系一致；背景解码和粒子几何共用该矩阵。
     const QRectF grid = m_current->textureRect.translated(-outRect.topLeft());
@@ -1037,79 +1250,42 @@ bool GPURenderer::beginFrame(const RenderTarget &renderTarget, const RenderViewp
                        float(grid.bottom()), float(grid.top()),
                        -1.0f, 1.0f);
 
-    // ── 第 2 步：将背景解码到线性 HDR 场景纹理 ─────────────────────────────
-    //
-    // SDR 输出仅解码 importRegion，以使带宽开销随重绘区域变化。合成区域始终包含在
-    // 导入区域内，旧粒子区域也已由当前桌面覆盖；HDR 输出则在前面扩展为完整输出。
-    if (!importRegion.isEmpty()) {
-        GLShader *bg = m_shaderBackground.get();
-        ShaderManager::instance()->pushShader(bg);
-        bg->setUniform("u_projection", m_projection);
-        setColorSpaceUniforms(bg, renderTarget, true);
-
-        glActiveTexture(GL_TEXTURE0);
-        GLTexture *backgroundSource = directImport ? sourceTexture : m_current->bgTexture.get();
-        backgroundSource->bind();
-        bg->setUniform("u_texture", 0);
-
-        // 背景是本帧对该区域的首次写入，使用覆盖写。
-        const GLboolean prevBlend = glIsEnabled(GL_BLEND);
-        glDisable(GL_BLEND);
-
-        // 四边形使用输出局部逻辑坐标，纹理坐标对应各导入矩形在完整输出中的位置。
-        // 所有矩形合并到一次 VBO 提交，避免绘制调用数量随 Region 矩形数增长。
-        //
-        // 投影矩阵的 y 轴向下，而 OpenGL 纹理原点位于左下，因此输出顶边对应 v=1。
-        // 背景导入和最终合成必须使用相同映射。
-        std::vector<ParticleVertex> &quads = m_regionQuads;
-        quads.clear();
-        quads.reserve(std::size_t(importPixels.rects().size()) * 6);
-        const QSize sourceSize = backgroundSource->size();
-        const double scale = viewport.scale();
-        const QMatrix4x4 sourceProjection = viewport.projectionMatrix();
-        const auto backgroundUv = [&](int x, int y) {
-            if (!directImport) {
-                return QPointF(double(x) / sourceSize.width(), 1.0 - double(y) / sourceSize.height());
-            }
-            // 直接使用最终合成的投影和视口，将实际输出像素反向采回私有纹理。
-            const QPointF p = pixelGrid.project(x, y);
-            const QVector4D clip = sourceProjection * QVector4D(float(p.x()), float(p.y()), 0, 1);
-            return QPointF(((clip.x() + 1.0) * .5 * m_savedViewport[2] + m_savedViewport[0]) / sourceSize.width(),
-                           ((clip.y() + 1.0) * .5 * m_savedViewport[3] + m_savedViewport[1]) / sourceSize.height());
-        };
-        for (const Rect &pixels : importPixels.rects()) {
-            const QPointF tl = pixelGrid.project(pixels.left(), pixels.top()) / scale - outRect.topLeft();
-            const QPointF br = pixelGrid.project(pixels.right(), pixels.bottom()) / scale - outRect.topLeft();
-            const float l = float(tl.x()), r = float(br.x());
-            const float t = float(tl.y()), b = float(br.y());
-            const QPointF uvLT = backgroundUv(pixels.left(), pixels.top());
-            const QPointF uvRT = backgroundUv(pixels.right(), pixels.top());
-            const QPointF uvLB = backgroundUv(pixels.left(), pixels.bottom());
-            const QPointF uvRB = backgroundUv(pixels.right(), pixels.bottom());
-            quads.insert(quads.end(), {
-                {l, b, float(uvLB.x()), float(uvLB.y()), 1, 1, 1, 1},
-                {r, b, float(uvRB.x()), float(uvRB.y()), 1, 1, 1, 1},
-                {l, t, float(uvLT.x()), float(uvLT.y()), 1, 1, 1, 1},
-                {r, b, float(uvRB.x()), float(uvRB.y()), 1, 1, 1, 1},
-                {r, t, float(uvRT.x()), float(uvRT.y()), 1, 1, 1, 1},
-                {l, t, float(uvLT.x()), float(uvLT.y()), 1, 1, 1, 1},
-            });
-        }
-        drawVertices(m_shaderBackground, quads);
-
-        ShaderManager::instance()->popShader();
-        if (prevBlend) {
-            glEnable(GL_BLEND);
-        }
-    }
-
     // 启用混合；各粒子图层在提交前设置其 Unity 材质对应的混合因子。
     //
     // 默认使用首个 Ring 图层的 One/OneMinusSrcAlpha 状态。
     glEnable(GL_BLEND);
     glBlendEquation(GL_FUNC_ADD);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    m_current->lastImportPixels = importArea;
+    m_current->lastPrefilterPixels = 0;
+    for (const Rect &r : m_frameBloomPrefilter.rects()) {
+        m_current->lastPrefilterPixels += qint64(r.width()) * r.height();
+    }
+    m_current->totalImportPixels += importArea;
+    if (m_frameReusesBloom) {
+        ++m_current->bloomReuses;
+    } else {
+        ++m_current->bloomLocalUpdates;
+    }
     switchGpuTimerPhase(GpuTimerPhase::Particle);
+    return true;
+}
+
+bool GPURenderer::recomposeCachedFrame(const RenderTarget &renderTarget, const RenderViewport &viewport,
+                                       const LogicalOutput *output, const Region &compositeRegion,
+                                       const Region &deviceDamage, bool skipBackground)
+{
+    if (!selectTargets(renderTarget, viewport, output, false) || m_current->firstFrame
+        || m_current->withoutBackground != skipBackground
+        || (!skipBackground && (!m_current->bgFbo || bloomColorChanged(*renderTarget.colorDescription())))) {
+        return false;
+    }
+    if (!beginFrame(renderTarget, viewport, compositeRegion, {}, {}, &deviceDamage,
+                    true, skipBackground)) {
+        return false;
+    }
+    const bool bloomOk = updateBloom(renderTarget);
+    endFrame(renderTarget, viewport, compositeRegion, bloomOk);
     return true;
 }
 
@@ -1216,7 +1392,7 @@ void GPURenderer::renderTriBurst(const TriBurstInstance &inst, const QPointF &ou
 void GPURenderer::flushTriBursts()
 {
     // Ring4 全部使用同一材质和 One/One 加法混合，可保持顶点顺序后一次性提交。
-    glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ONE, GL_ONE);
+    glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
     flushVertices(m_shaderAdditive, m_texTriangle.get());
     glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 }
@@ -1243,9 +1419,9 @@ void GPURenderer::renderTrail(const std::vector<StrokeData> &strokes,
         const auto vertex = [&](std::size_t index) {
             const auto &v = ribbon[index];
             const auto &sample = stroke.samples[stroke.samples.size() - 1 - v.sample];
+            const QPointF p = stroke.ribbonVertexPosition(v.position, origin);
             return ParticleVertex{
-                float(origin.x() + double(v.position[0]) * stroke.worldUnitPx),
-                float(origin.y() - double(v.position[1]) * stroke.worldUnitPx), v.u, v.v,
+                float(p.x()), float(p.y()), v.u, v.v,
                 float(sample.color[0] * hdrGain), float(sample.color[1] * hdrGain),
                 float(sample.color[2] * hdrGain), float(sample.alpha)};
         };
@@ -1264,7 +1440,7 @@ void GPURenderer::renderTrail(const std::vector<StrokeData> &strokes,
 
     // 拖尾材质使用 BaTouchAdditive.shader 的 One/One 加法混合，RGB 和透明度使用
     // 相同因子。
-    glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ONE, GL_ONE);
+    glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
     flushVertices(m_shaderAdditive, m_texTrail.get());
     glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 }
@@ -1314,13 +1490,13 @@ void GPURenderer::restoreVertexState()
     m_vertexStateCaptured = false;
 }
 
-bool GPURenderer::renderBloom(const Region &globalChangedRegion)
+bool GPURenderer::renderBloom(const RenderTarget &renderTarget, const Region &prefilterPixels)
 {
     if (!m_current || m_current->bloomLevels.empty() || !m_shaderBloomPrefilter
         || !m_shaderBloomDownsample || !m_shaderBloomUpsample) {
         return false;
     }
-    if (globalChangedRegion.isEmpty()) {
+    if (prefilterPixels.isEmpty()) {
         return true;
     }
 
@@ -1350,28 +1526,34 @@ bool GPURenderer::renderBloom(const Region &globalChangedRegion)
         GLFramebuffer::popFramebuffer();
     };
 
-    // 预筛选和降采样的四点核向外扩展一个源纹理像素。上采样同时依赖低分辨率
-    // 四点核和本级同位置像素，因此使用两条传播区域的并集。
+    // 预筛选和降采样的四点核偏移一个源纹理像素；区域映射还计入双线性足迹。
+    // 上采样同时依赖低分辨率四点核和本级同位置像素，因此合并两条传播区域。
     m_current->downRegions.resize(levels.size());
     m_current->upRegions.resize(levels.size());
     std::vector<Region> &downRegions = m_current->downRegions;
     std::vector<Region> &upRegions = m_current->upRegions;
-    Region changedInHdr = mapGlobalRegionToTexture(globalChangedRegion,
-                                                    m_current->textureRect,
-                                                    m_current->devicePx, 0);
-    downRegions[0] = mapTextureRegion(changedInHdr, m_current->devicePx,
-                                      levels[0].size, 1);
+    downRegions[0] = prefilterPixels;
     for (std::size_t i = 1; i < levels.size(); i++) {
         downRegions[i] = mapTextureRegion(downRegions[i - 1], levels[i - 1].size,
-                                          levels[i].size, 1);
+                                          levels[i].size, kBloomDownsampleOffset);
     }
 
     // ── 阶段 1：预筛选，HDR 全分辨率到第 0 级降采样目标 ───────────────────
     {
+        const bool readDesktop = !m_frameWithoutBackground && !m_frameActiveBloomPrefilter.isEmpty();
         GLShader *sh = m_shaderBloomPrefilter.get();
         ShaderManager::instance()->pushShader(sh);
         sh->setUniform("u_projection", identity);
         sh->setUniform("u_texture", 0);
+        sh->setUniform("u_desktopTexture", 1);
+        sh->setUniform("u_readDesktop", readDesktop ? 1 : 0);
+        GLint previousTexture = 0;
+        if (readDesktop) {
+            setColorSpaceUniforms(m_shaderBloomPrefilter, renderTarget, true);
+            glActiveTexture(GL_TEXTURE1);
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
+            m_current->bgTexture->bind();
+        }
         // 软膝曲线系数采用 PPv2 的 _Threshold 打包方式
         // （Bloom.cs：`new Vector4(lthresh, lthresh - knee, knee * 2f, 0.25f / knee)`）。
         sh->setUniform("u_filter", QVector4D(kBloomThreshold,
@@ -1388,6 +1570,11 @@ bool GPURenderer::renderBloom(const Region &globalChangedRegion)
         m_current->hdrTexture->bind();
         blitTo(levels[0].downFbo.get(), levels[0].size,
                m_shaderBloomPrefilter, downRegions[0]);
+        if (readDesktop) {
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, GLuint(previousTexture));
+            glActiveTexture(GL_TEXTURE0);
+        }
         ShaderManager::instance()->popShader();
     }
 
@@ -1447,7 +1634,7 @@ bool GPURenderer::renderBloom(const Region &globalChangedRegion)
             hi.downTexture->bind();
 
             Region affectedByLo = mapTextureRegion(loChanged, lo.size, hi.size,
-                                                   int(std::ceil(m_current->bloomSampleScale)) + 1);
+                                                   double(m_current->bloomSampleScale) * 0.5);
             upRegions[i - 1] = affectedByLo.united(downRegions[i - 1]);
             blitTo(hi.upFbo.get(), hi.size, m_shaderBloomUpsample, upRegions[i - 1]);
             loChanged = upRegions[i - 1];
@@ -1468,32 +1655,27 @@ bool GPURenderer::renderBloom(const Region &globalChangedRegion)
     return true;
 }
 
-bool GPURenderer::updateBloom(const RenderTarget &renderTarget, const Region &requestedBloomSourceRegion)
+bool GPURenderer::updateBloom(const RenderTarget &renderTarget)
 {
     Q_ASSERT(m_current);
-    endGpuTimerPhase();
-    const Rect outputLogical = alignedLogicalRect(m_current->renderRect);
-    // 辉光在最终合成前执行，并从当前与上一帧原始亮源区域的并集开始传播。当前区域
-    // 更新新增或移动的亮源，上一帧区域清除消失的亮源；各级采样核在 renderBloom()
-    // 内继续外扩。
-    const Region currentBloomSource = requestedBloomSourceRegion.intersected(outputLogical);
-    Region bloomUpdateRegion = currentBloomSource;
-    bloomUpdateRegion += m_current->previousBloomSourceRegion.intersected(outputLogical);
-    if (needsFullBloomRefresh(*renderTarget.colorDescription())) {
-        // 色彩切换时重算整屏，清除局部亮源区域之外的旧辉光。
-        bloomUpdateRegion = Region(outputLogical);
+    switchGpuTimerPhase(GpuTimerPhase::Bloom);
+    if (m_frameReusesBloom) {
+        const bool compatible = m_current->bloomValid && (m_frameWithoutBackground
+            || (m_current->previousBloomColor && *m_current->previousBloomColor == *renderTarget.colorDescription()));
+        switchGpuTimerPhase(GpuTimerPhase::Composite);
+        return compatible;
     }
-    beginGpuTimerPhase(GpuTimerPhase::Bloom);
-    if (m_current->bloomLevels.empty() && !bloomUpdateRegion.isEmpty()) {
+    if (m_current->bloomLevels.empty() && !m_frameBloomPrefilter.isEmpty()) {
         const auto now = std::chrono::steady_clock::now();
         if (now >= m_current->bloomRetryAt && !prepareBloomPyramid(*m_current)) {
             // 保留本帧的粒子输出，活动期间最多每秒重试一次。
             m_current->bloomRetryAt = now + kBloomRetryDelay;
         }
     }
-    const bool bloomOk = renderBloom(bloomUpdateRegion);
+    const bool bloomOk = renderBloom(renderTarget, m_frameBloomPrefilter);
+    m_current->bloomValid = bloomOk;
     m_current->previousBloomColor = renderTarget.colorDescription();
-    m_current->previousBloomSourceRegion = currentBloomSource;
+    m_current->previousBloomPrefilter = m_frameActiveBloomPrefilter;
     switchGpuTimerPhase(GpuTimerPhase::Composite);
     return bloomOk;
 }
@@ -1513,8 +1695,10 @@ void GPURenderer::endFrame(const RenderTarget &renderTarget, const RenderViewpor
     // 合成区域使用全局逻辑坐标，先与当前输出求交；空区域可跳过合成。
     const QRectF &out = m_current->renderRect;
     const Rect outputLogical = alignedLogicalRect(out);
-    const Region compositeRegion = requestedCompositeRegion.intersected(outputLogical);
-    if (compositeRegion.isEmpty()) {
+    const OutputPixelGrid pixelGrid(viewport, m_current->devicePx);
+    const Region compositePixels = m_frameCompositePixels.intersected(
+        pixelGrid.map(requestedCompositeRegion.intersected(outputLogical)));
+    if (compositePixels.isEmpty()) {
         // 每条返回路径都必须闭合计时查询，避免下一帧 glBeginQuery() 失败。
         finishGpuTimingFrame(false);
         restoreVertexState();
@@ -1522,18 +1706,21 @@ void GPURenderer::endFrame(const RenderTarget &renderTarget, const RenderViewpor
         return;
     }
 
-    // 最终合成执行 main + bloom * intensity * color，并按输出传递函数编码。HDR
-    // 场景纹理已包含桌面和全部粒子，因此使用覆盖写。
-
-    GLShader *composite = m_shaderComposite.get();
-    ShaderManager::instance()->pushShader(composite);
-    composite->setUniform("u_projection", viewport.projectionMatrix());
-    // 编码参数必须与 beginFrame() 的解码参数一致，以保持桌面颜色往返不变。
-    setColorSpaceUniforms(composite, renderTarget, false);
+    GLShader *program = m_shaderComposite.get();
+    ShaderManager::instance()->pushShader(program);
+    program->setUniform("u_projection", viewport.projectionMatrix());
+    setColorSpaceUniforms(m_shaderComposite, renderTarget, false);
+    program->setUniform("u_readDesktop", m_frameWithoutBackground ? 0 : 1);
+    if (!m_frameWithoutBackground) {
+        const auto &primaries = renderTarget.colorDescription()->containerColorimetry();
+        const QMatrix4x4 desktopToWorking = primaries == Colorimetry::BT709 ? QMatrix4x4{}
+            : primaries.relativeColorimetricTo(Colorimetry::BT709);
+        program->setUniform("u_desktopToWorking", desktopToWorking);
+    }
 
     glActiveTexture(GL_TEXTURE0);
     m_current->hdrTexture->bind();
-    composite->setUniform("u_hdrTexture", 0);
+    program->setUniform("u_hdrTexture", 0);
 
     // 辉光通常位于第 0 级 up；只有一级时位于 down。链路不可用时将强度设为 0，
     // 但仍绑定合法纹理，避免悬空采样器产生未定义行为。
@@ -1551,21 +1738,26 @@ void GPURenderer::endFrame(const RenderTarget &renderTarget, const RenderViewpor
     } else {
         m_current->hdrTexture->bind();
     }
-    composite->setUniform("u_bloomTexture", 1);
-    composite->setUniform("u_bloomIntensity", bloomOk ? kBloomIntensity : 0.0f);
+    program->setUniform("u_bloomTexture", 1);
+    program->setUniform("u_bloomIntensity", bloomOk ? kBloomIntensity : 0.0f);
     // _Bloom_Color 与强度共同作用于辉光项。
-    composite->setUniform("u_bloomColor",
+    program->setUniform("u_bloomColor",
                           QVector3D(kBloomColor[0], kBloomColor[1], kBloomColor[2]));
-    composite->setUniform("u_bloomTexelSize",
+    program->setUniform("u_bloomTexelSize",
                         QVector2D(float(bloomTexel.width()), float(bloomTexel.height())));
-    composite->setUniform("u_sampleScale", m_current->bloomSampleScale);
+    program->setUniform("u_sampleScale", m_current->bloomSampleScale);
+    GLint previousDesktopTexture = 0;
+    if (!m_frameWithoutBackground) {
+        glActiveTexture(GL_TEXTURE2);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousDesktopTexture);
+        m_current->bgTexture->bind();
+        program->setUniform("u_desktopTexture", 2);
+    }
     glActiveTexture(GL_TEXTURE0);
 
     // RenderViewport::projectionMatrix() 已经包含 OutputTransform，顶点保持缩放后的
     // 全局逻辑坐标即可。这里若再调用 mapToRenderTarget()，旋转会被应用两次，90°
     // 输出最终表现为特效位置与鼠标上下镜像。
-    const OutputPixelGrid pixelGrid(viewport, m_current->devicePx);
-    const Region compositePixels = pixelGrid.map(compositeRegion);
     const QSize size = m_current->devicePx;
 
     // 投影坐标 y 轴向下，私有帧缓冲纹理坐标 y 轴向上。
@@ -1591,16 +1783,18 @@ void GPURenderer::endFrame(const RenderTarget &renderTarget, const RenderViewpor
         });
     }
 
-    // 场景纹理已经包含桌面和粒子，最终合成必须关闭混合并覆盖写入。调用方保证
-    // compositeRegion 被 beginFrame() 的导入区域包含，避免写回未更新的场景内容。
-    glDisable(GL_BLEND);
-
-    // 最终合成复用同一 VAO/VBO 路径；未使用的顶点色属性会返回 -1 并被跳过。
+    // Linear blending writes the combined desktop and effect in one pass.
+    // Both paths leave the output's alpha channel to KWin.
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    glBlendFuncSeparate(GL_ONE, m_frameWithoutBackground ? GL_ONE_MINUS_SRC_ALPHA : GL_ZERO, GL_ZERO, GL_ONE);
     drawVertices(m_shaderComposite, quads);
-
+    if (!m_frameWithoutBackground) {
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, GLuint(previousDesktopTexture));
+        glActiveTexture(GL_TEXTURE0);
+    }
     ShaderManager::instance()->popShader();
-
-    m_current->previousCompositeRegion = compositeRegion;
 
     finishGpuTimingFrame(true);
     restoreVertexState();
@@ -1738,7 +1932,7 @@ void GPURenderer::renderMeshTri(double cx, double cy, const MeshTriEmission &sub
     // Dissolve 的编译材质状态为 RGB 使用 SrcAlpha/One，透明度使用 One/One。
     // 输出透明度为 texAlpha * vertexColor.a，因此源透明度因子会保留纹理两端的
     // 钟形衰减。最终合成不将该透明度作为桌面覆盖度。
-    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ONE, GL_ONE);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
     flushVertices(m_shaderDissolve, m_texGradRing3.get());
     glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);  // 恢复帧内默认状态。
 }
@@ -1812,7 +2006,7 @@ void GPURenderer::renderTriBurstGeometry(double cx, double cy, const TriBurstEmi
 
     if (flush) {
         // Ring3 在队列 4499 完成后，以队列 4550 的纯加法材质提交。
-        glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ONE, GL_ONE);
+        glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
         flushVertices(m_shaderAdditive, m_texTriangle.get());
         glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE,
                             GL_ONE_MINUS_SRC_ALPHA);
@@ -1852,7 +2046,7 @@ GpuRendererCache::~GpuRendererCache()
     releaseDevice(nullptr);
 }
 
-GpuRendererCache::Entry *GpuRendererCache::current(const RenderDevice *device)
+GpuRendererCache::Entry *GpuRendererCache::existing() const
 {
     auto *context = EglContext::currentContext();
     if (!context) {
@@ -1868,7 +2062,23 @@ GpuRendererCache::Entry *GpuRendererCache::current(const RenderDevice *device)
             return entry.get();
         }
     }
+    return nullptr;
+}
 
+GpuRendererCache::Entry *GpuRendererCache::current(const RenderDevice *device)
+{
+    if (auto *entry = existing()) {
+        return entry;
+    }
+    auto *context = EglContext::currentContext();
+    if (!context) {
+        return nullptr;
+    }
+#ifndef BA_CLICK_FX_KWIN_LEGACY_PAINTSCREEN
+    if (context->isFailed()) {
+        return nullptr;
+    }
+#endif
     auto entry = std::make_unique<Entry>();
 #ifndef BA_CLICK_FX_KWIN_LEGACY_PAINTSCREEN
     entry->contextRef = context->weak_from_this().lock();

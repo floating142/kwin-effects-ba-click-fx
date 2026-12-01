@@ -105,13 +105,21 @@ Click the settings button next to **BA Click FX** in **Desktop Effects**. Select
 | Tab | Controls |
 | --- | --- |
 | **Effects** | Click animations, trigger buttons, trails, always-on trails, and particles along the trail |
-| **Appearance** | Animation speed, overall size, and per-display scaling |
+| **Appearance** | Animation speed, effect frame rate, desktop smoothness protection, background sampling, overall size, and per-display scaling |
 | **Where to show** | Desktop-only mode, fullscreen suppression, and app exclusions |
 | **Diagnostics** | Log level, repaint-region outlines, and reports |
 
 Click animations, trails, and distance particles are enabled by default, with the left button as the only trigger. Fullscreen suppression is off by default. Each newly pressed selected button plays one click burst. Selected buttons share a trail until the last one is released. **Always show trail** works with all trigger buttons cleared. Context menus and middle-click paste continue to work.
 
 With per-display scaling enabled, each display uses its own scale. Displays without a saved value default to `1.00`.
+
+The effect follows KWin's presentation cadence on the display under the pointer by default. Select 30, 60, 120, or a custom 15–360 FPS to reduce effect-driven repaints on high-refresh displays. KWin controls display refresh, vertical sync, and variable refresh rate.
+
+By default, particles and glow blend with the desktop in linear light using the original material rules. The result uses the game's SDR range before conversion to the display gamut. On HDR displays the effect uses the display's SDR reference white, and existing HDR desktop details show through the particles. Blue light may appear paler over white windows.
+
+Enable **Skip desktop background sampling** to calculate bloom from particles alone and overlay the effect as a transparent layer. On battery, a 30 FPS effect cap and turning off always-on trails can further reduce rendering work.
+
+**Prioritize desktop smoothness** is enabled by default. When the GPU is busy or a frame deadline is tight, the effect can lower its update rate, briefly reuse its last frame, or skip drawing. Turn this setting off to render the full effect at the selected update rate. Under load, this may affect video and window animations. Both settings continue to record pointer motion for the trail.
 
 With fullscreen suppression enabled, dragging into a fullscreen window stops emission and lets existing particles and trails fade. Leaving the window starts a new stroke at the current pointer position. To exclude an app, enable app exclusions under **Where to show** and use **Pick window…** to add it.
 

@@ -40,6 +40,8 @@ private:
     QJsonObject editedOutputScaleOverrides() const;
     int selectedTriggerButtons() const;
     void setTriggerButtons(int buttons);
+    int selectedFrameRateLimit() const;
+    void setFrameRateLimit(int fps);
     void updateGlobalScaleVisibility();
     void rebuildOutputScaleEditors();
     void refreshOutputMetadata();

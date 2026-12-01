@@ -11,6 +11,7 @@
 #include "unity/lineribbon.h"
 #include "subsystems.h"
 
+#include <QList>
 #include <QPointF>
 #include <QRectF>
 #include <cstdint>
@@ -35,10 +36,11 @@ class TrailStream
 {
 public:
     /// 开始新笔划，并插入断笔标记。
-    void beginStroke(const QPointF &p, double worldUnitPx = 0);
+    void beginStroke(const QPointF &p, double worldUnitPx = 0, double age = 0);
 
     /// 追加从 `from` 到 `to` 的轨迹段。
     void addSegment(const QPointF &from, const QPointF &to, double worldUnitPx = 0);
+    bool sampleMotion(const QPointF &p, double worldUnitPx, double minStep, double age = 0);
     void setHead(const QPointF &point, double worldUnitPx = 0)
     {
         m_head = point;
@@ -62,7 +64,7 @@ public:
 
 private:
     /// 插入轨迹点，并从头部移除超过容量上限的点。
-    void pushPoint(const QPointF &p, bool penUp, double worldUnitPx);
+    void pushPoint(const QPointF &p, bool penUp, double worldUnitPx, double age = 0);
 
     std::deque<TrailPoint> m_points;
     std::optional<QPointF> m_head;
@@ -96,6 +98,13 @@ struct StrokeData
     std::vector<baclickfx::unity::TrailPointRecord> sourcePoints;
     std::vector<std::array<float, 3>> preparedPoints;
     std::vector<float> emissionFlags;
+
+    QPointF ribbonVertexPosition(const baclickfx::unity::LinePoint &position,
+                                 const QPointF &origin) const
+    {
+        return QPointF(origin.x() + double(position[0]) * worldUnitPx,
+                       origin.y() - double(position[1]) * worldUnitPx);
+    }
 };
 
 /**
@@ -112,6 +121,9 @@ std::vector<StrokeData> buildTrailStrokes(const TrailStream &stream,
 
 void buildTrailStrokes(const TrailStream &stream, const baclickfx::Subsystem &trail,
                        std::vector<StrokeData> &out);
+
+/// Append conservative logical bounds of the triangles in a rendered ribbon.
+void appendTrailBloomBounds(const StrokeData &stroke, QList<QRect> &bounds);
 
 /// 采样 TrailRenderer 渐变颜色，并返回线性 RGB；`tNorm=0` 为头部。
 baclickfx::Rgb evalTrailGradientColor(const baclickfx::Subsystem &trail, double tNorm);

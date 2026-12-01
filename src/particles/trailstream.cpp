@@ -2,6 +2,7 @@
 
 #include "trailstream.h"
 #include "curveutils.h"
+#include "render/damageutils.h"
 
 #include <QLineF>
 
@@ -20,28 +21,21 @@ namespace
 // 实现级容量上限，用于约束内存和绘制开销。1000 点可覆盖 0.3 秒内约 1800px 路程。
 constexpr std::size_t kMaxPoints = 1000;
 
-// 按 TrailRenderer.textureMode 和 textureScale 计算纹理 U 坐标。
-double sampleTrailTextureU(const baclickfx::Subsystem &trail, double distancePx,
-                           double totalLengthPx)
+struct TrailGradient
 {
-    // worldUnitPx 已包含输出高度归一化和 globalScale。
-    const double worldUnitPx = std::max(1e-3, trail.worldUnitPx);
+    Rgb color;
+    double alpha;
+};
 
-    // mode 0 = Stretch：整条轨迹铺满一次贴图；其余按世界单位重复。
-    double u = trail.textureMode == 0
-        ? (totalLengthPx > 1e-6 ? distancePx / totalLengthPx : 0.0)
-        : distancePx / worldUnitPx;
-    u *= trail.textureScale;
-
-    const auto wrap = [](double v) {
-        v = std::fmod(v, 1.0);
-        return v < 0 ? v + 1.0 : v;
-    };
-
-    if (trail.textureMode != 0) {
-        return wrap(u);
+TrailGradient sampleTrailGradient(const baclickfx::Subsystem &trail, double tNorm)
+{
+    if (!trail.particleGradient || !trail.particleGradient->enabled) {
+        return {{0, .3905813694000244, 1}, 1};
     }
-    return trail.textureClamp ? clamp(u, 0, 1) : wrap(u);
+    // 原生 LineRenderer 沿长度求 Gradient，再打包 RGBA8 顶点色。Forward
+    // 着色器直接透传这些值。
+    const auto bytes = trail.particleGradient->evaluateBytes(float(clamp(tNorm, 0, 1)));
+    return {{bytes[0] / 255.0, bytes[1] / 255.0, bytes[2] / 255.0}, bytes[3] / 255.0};
 }
 
 // 采样 TrailRenderer.widthCurve 的宽度倍率。
@@ -60,18 +54,12 @@ double sampleTrailWidthFactor(const baclickfx::Subsystem &trail, double tNorm)
 
 double evalTrailGradientAlpha(const baclickfx::Subsystem &trail, double tNorm)
 {
-    if (!trail.particleGradient || !trail.particleGradient->enabled) return 1;
-    return trail.particleGradient->evaluateBytes(float(clamp(tNorm, 0, 1)))[3] / 255.0;
+    return sampleTrailGradient(trail, tNorm).alpha;
 }
 
 Rgb evalTrailGradientColor(const baclickfx::Subsystem &trail, double tNorm)
 {
-    if (!trail.particleGradient || !trail.particleGradient->enabled) return {0, .3905813694000244, 1};
-    // 原生 LineRenderer 先沿长度求 Gradient，再打包 RGBA8 顶点色。
-    const auto bytes = trail.particleGradient->evaluateBytes(float(clamp(tNorm, 0, 1)));
-    // Trail 顶点色由原 Forward 顶点着色器直接透传；它没有粒子系统的
-    // ApplyActiveColorSpace 步骤，不能复用 ParticleSystem 的 sRGB 解码。
-    return {bytes[0] / 255.0, bytes[1] / 255.0, bytes[2] / 255.0};
+    return sampleTrailGradient(trail, tNorm).color;
 }
 
 std::vector<StrokeData> buildTrailStrokes(const TrailStream &stream,
@@ -152,14 +140,10 @@ void buildTrailStrokes(const TrailStream &stream, const baclickfx::Subsystem &tr
             const double headT = 1.0 - clamp(geometryT, 0, 1);
             StrokeSample sample;
             sample.pos = position(i);
-            sample.headT = headT;
             const double pointUnit = worldUnitAt(i);
             const double pointWidth = pointUnit == trail.worldUnitPx
                 ? baseWidth : std::max(0.01, trail.widthMultiplier * pointUnit);
             sample.width = pointWidth * sampleTrailWidthFactor(trail, headT);
-            sample.textureU = 1.0 - sampleTrailTextureU(trail, pathLength, data.totalLength);
-            sample.alpha = evalTrailGradientAlpha(trail, headT);
-            sample.color = evalTrailGradientColor(trail, headT);
             data.samples.push_back(sample);
             if (i + 1 < count) pathLength += data.segmentLengths[i];
         }
@@ -196,8 +180,9 @@ void buildTrailStrokes(const TrailStream &stream, const baclickfx::Subsystem &tr
                 auto &sample = data.samples[count - 1 - i];
                 sample.headT = data.ribbonScratch.progress[i];
                 sample.textureU = sample.headT;
-                sample.color = evalTrailGradientColor(trail, sample.headT);
-                sample.alpha = evalTrailGradientAlpha(trail, sample.headT);
+                const TrailGradient gradient = sampleTrailGradient(trail, sample.headT);
+                sample.color = gradient.color;
+                sample.alpha = gradient.alpha;
             }
         } else {
             outputCount--;
@@ -207,20 +192,51 @@ void buildTrailStrokes(const TrailStream &stream, const baclickfx::Subsystem &tr
     out.resize(outputCount);
 }
 
+void appendTrailBloomBounds(const StrokeData &stroke, QList<QRect> &bounds)
+{
+    constexpr std::size_t verticesPerBounds = 16;
+    constexpr int tilePx = 16;
+    const auto &ribbon = stroke.ribbon;
+    // Each chunk starts at the previous chunk's last two vertices so the
+    // strip triangle across a chunk boundary is covered as well.
+    for (std::size_t first = 0; first + 2 < ribbon.size(); first += verticesPerBounds - 2) {
+        const std::size_t end = std::min(first + verticesPerBounds, ribbon.size());
+        auto min = ribbon[first].position;
+        auto max = min;
+        for (std::size_t i = first + 1; i < end; ++i) {
+            const auto &position = ribbon[i].position;
+            min[0] = std::min(min[0], position[0]);
+            min[1] = std::min(min[1], position[1]);
+            max[0] = std::max(max[0], position[0]);
+            max[1] = std::max(max[1], position[1]);
+        }
+        const QPointF topLeft = stroke.ribbonVertexPosition({min[0], max[1]}, stroke.ribbonOrigin);
+        const QPointF bottomRight = stroke.ribbonVertexPosition({max[0], min[1]}, stroke.ribbonOrigin);
+        // Cover float rounding and merge nearby chunks before constructing the Region.
+        const QRect rect = baclickfx::quantizeDamageRect(
+            QRectF(topLeft, bottomRight).adjusted(-1, -1, 1, 1), tilePx);
+        if (bounds.isEmpty() || bounds.back() != rect) {
+            bounds.append(rect);
+        }
+    }
+}
+
 // TrailStream
 
-void TrailStream::pushPoint(const QPointF &p, bool penUp, double worldUnitPx)
+void TrailStream::pushPoint(const QPointF &p, bool penUp, double worldUnitPx, double age)
 {
-    m_points.push_back(TrailPoint{p, float(m_time), penUp, worldUnitPx});
+    const float birth = std::max(m_points.empty() ? 0.f : m_points.back().birthTime,
+        float(m_time - age));
+    m_points.push_back(TrailPoint{p, birth, penUp, worldUnitPx});
     setHead(p, worldUnitPx);
     if (m_points.size() > kMaxPoints) {
         m_points.pop_front();
     }
 }
 
-void TrailStream::beginStroke(const QPointF &p, double worldUnitPx)
+void TrailStream::beginStroke(const QPointF &p, double worldUnitPx, double age)
 {
-    pushPoint(p, true, worldUnitPx);
+    pushPoint(p, true, worldUnitPx, age);
 }
 
 void TrailStream::addSegment(const QPointF &from, const QPointF &to, double worldUnitPx)
@@ -229,6 +245,21 @@ void TrailStream::addSegment(const QPointF &from, const QPointF &to, double worl
         pushPoint(from, true, worldUnitPx);
     }
     pushPoint(to, false, worldUnitPx);
+}
+
+bool TrailStream::sampleMotion(const QPointF &p, double worldUnitPx, double minStep, double age)
+{
+    if (m_points.empty()) {
+        beginStroke(p, worldUnitPx, age);
+        return true;
+    }
+    const QPointF delta = p - m_points.back().pos;
+    if (QPointF::dotProduct(delta, delta) > minStep * minStep) {
+        pushPoint(p, false, worldUnitPx, age);
+        return true;
+    }
+    setHead(p, worldUnitPx);
+    return false;
 }
 
 bool TrailStream::retireExpired(double lifeSec)

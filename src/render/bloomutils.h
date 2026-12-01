@@ -15,8 +15,12 @@ struct BloomPyramidParams
     float sampleScale = 1.0f;
 };
 
+inline constexpr int kBloomMaxLevels = 16;
+
 /// 从单个输出的设备像素尺寸计算半分辨率的第 0 级尺寸。
 QSize bloomBaseSize(const QSize &devicePixels);
+
+QSize nextBloomLevelSize(const QSize &size);
 
 /// 按 Unity PPv2 的 Diffusion 公式计算级数和采样尺度。
 /// `baseSize` 必须是 `bloomBaseSize()` 的结果，不能传虚拟桌面并集。

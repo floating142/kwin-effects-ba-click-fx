@@ -12,13 +12,17 @@ namespace
 {
 // Unity PPv2 的固定 Diffusion 设置和最大金字塔级数。
 constexpr int kBloomDiffusion = 7;
-constexpr int kBloomMaxLevels = 16;
 }
 
 QSize bloomBaseSize(const QSize &devicePixels)
 {
     // AnamorphicRatio 为 0 时，PPv2 从输出尺寸的一半开始建立金字塔。
     return QSize(devicePixels.width() / 2, devicePixels.height() / 2);
+}
+
+QSize nextBloomLevelSize(const QSize &size)
+{
+    return QSize(std::max(1, size.width() / 2), std::max(1, size.height() / 2));
 }
 
 BloomPyramidParams bloomPyramidParams(const QSize &baseSize)
@@ -40,19 +44,19 @@ BloomPyramidParams bloomPyramidParams(const QSize &baseSize)
 double bloomReachPx(const QSize &devicePixels, double scale)
 {
     const BloomPyramidParams params = bloomPyramidParams(bloomBaseSize(devicePixels));
-    // 每次采样的双线性足迹也占半个源纹理像素。降采样四点核贡献 1.5，
-    // 上采样（含最终合成）贡献 sampleScale/2 + 0.5，不能只估计最粗一级。
+    // Track the distance between texel centers. Bilinear filtering can carry
+    // a nonzero sample one texel beyond its center at each step.
     // 使用实际纹理尺寸计算，覆盖奇数分辨率、窄屏及短边已降到 1 的金字塔。
-    double reachDevice = 1.5; // 全分辨率到第 0 级的预筛选。
+    double reachDevice = 2.0; // 全分辨率到第 0 级的预筛选。
     QSize level = bloomBaseSize(devicePixels).expandedTo(QSize(1, 1));
     for (int i = 0; i < params.iterations; ++i) {
         const double texel = std::max(double(devicePixels.width()) / level.width(),
                                       double(devicePixels.height()) / level.height());
-        reachDevice += (double(params.sampleScale) * .5 + .5) * texel;
+        reachDevice += (double(params.sampleScale) * .5 + 1.0) * texel;
         if (i + 1 < params.iterations) {
-            reachDevice += 1.5 * texel;
+            reachDevice += 2.0 * texel;
         }
-        level = QSize(std::max(1, level.width() / 2), std::max(1, level.height() / 2));
+        level = nextBloomLevelSize(level);
     }
     return reachDevice / std::max(scale, 0.01);
 }

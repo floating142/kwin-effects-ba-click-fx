@@ -27,6 +27,10 @@ inline constexpr const char *kDebugDamage = "DebugDamage";
 
 /// 动画时间倍率的配置键。
 inline constexpr const char *kTimeScale = "TimeScale";
+inline constexpr const char *kFrameRateLimit = "FrameRateLimit";
+inline constexpr const char *kProtectDesktop = "ProtectDesktop";
+inline constexpr const char *kSkipBackground = "SkipBackground";
+inline constexpr const char *kLegacyLinearBlending = "LinearBlending";
 
 /// 特效整体缩放倍率的配置键。
 inline constexpr const char *kGlobalScale = "GlobalScale";
@@ -81,6 +85,28 @@ inline constexpr LogLevel kLogLevelDefault = LogLevel::Off;
 
 /// 默认关闭重绘区域可视化。
 inline constexpr bool kDebugDamageDefault = false;
+
+inline constexpr int kFrameRateLimitDefault = 0;
+inline constexpr bool kProtectDesktopDefault = true;
+inline constexpr bool kSkipBackgroundDefault = false;
+
+// When both options were saved, linear blending took precedence.
+constexpr bool migratedSkipBackground(bool skipBackground, bool legacyLinearBlending)
+{
+    return skipBackground && !legacyLinearBlending;
+}
+inline constexpr int kFrameRateLimitMin = 15;
+inline constexpr int kFrameRateLimitMax = 360;
+
+constexpr int normalizedFrameRateLimit(int fps)
+{
+    if (fps <= 0) {
+        return kFrameRateLimitDefault;
+    }
+    return fps < kFrameRateLimitMin ? kFrameRateLimitMin
+        : fps > kFrameRateLimitMax ? kFrameRateLimitMax
+        : fps;
+}
 
 /// 默认动画时间倍率。
 inline constexpr double kTimeScaleDefault = 1.0;

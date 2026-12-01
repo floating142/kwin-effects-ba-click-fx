@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 add_library(kwin4_effect_ba_click_fx MODULE)
+ba_click_fx_add_shaders(kwin4_effect_ba_click_fx)
 
 # KWin 的 ABI 和工厂 IID 均绑定到完整版本。目标级定义使所有 C++ 文件随版本
 # 变化重新编译；本地版本标记让 AutoMoc 同步更新 main.moc，即使系统头文件的
@@ -80,8 +81,3 @@ file(WRITE ${CMAKE_BINARY_DIR}/data-install-dir.txt "${KDE_INSTALL_FULL_DATADIR}
 install(DIRECTORY ${CMAKE_SOURCE_DIR}/assets/
         DESTINATION ${KDE_INSTALL_DATADIR}/kwin/effects/ba-click-fx/assets
         FILES_MATCHING PATTERN "*.png" PATTERN "*.obj")
-
-# 着色器以独立资源安装，仅在效果初始化时读取和编译。
-install(DIRECTORY ${CMAKE_SOURCE_DIR}/shader/
-        DESTINATION ${KDE_INSTALL_DATADIR}/kwin/effects/ba-click-fx/shader
-        FILES_MATCHING PATTERN "*.vert" PATTERN "*.frag" PATTERN "*.glsl")

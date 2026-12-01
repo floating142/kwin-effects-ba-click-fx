@@ -7,6 +7,7 @@
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QComboBox>
 #include <QDBusConnection>
 #include <QDBusContext>
 #include <QDBusMessage>
@@ -17,6 +18,7 @@
 #include <QJsonObject>
 #include <QScreen>
 #include <QSlider>
+#include <QSpinBox>
 #include <QTemporaryDir>
 #include <QTest>
 
@@ -62,7 +64,9 @@ class ConfigTests final : public QObject
     Q_OBJECT
 private Q_SLOTS:
     void initTestCase();
+    void installedTranslations();
     void triggerButtonsSavePreviewCancelAndDefaults();
+    void frameRatePresetsAndCustomPersist();
     void newDisplayKeepsDefaultScaleWhenSavingOtherSettings();
     void delayedOutputMetadataUsesUuidWhenEditingScale();
     void screenRefreshWaitsForPendingEdits();
@@ -80,6 +84,102 @@ void ConfigTests::initTestCase()
     QVERIFY(service.registerService(QStringLiteral("org.kde.KWin")));
     QVERIFY(service.registerObject(
         QStringLiteral("/Effects"), &m_effects, QDBusConnection::ExportAllSlots));
+}
+
+void ConfigTests::installedTranslations()
+{
+    const QString pluginPath = qEnvironmentVariable("BA_CLICK_FX_TEST_INSTALLED_KCM");
+    if (pluginPath.isEmpty()) {
+        QSKIP("Requires a staged installation with its own translation catalog");
+    }
+    const KPluginMetaData metadata(pluginPath);
+    auto module = std::unique_ptr<KCModule>(KPluginFactory::instantiatePlugin<KCModule>(metadata).plugin);
+    QVERIFY(module);
+    const auto *protection = module->widget()->findChild<QCheckBox *>(QStringLiteral("protectDesktopCheckBox"));
+    QVERIFY(protection);
+    const bool traditional = qEnvironmentVariable("LANGUAGE") == QStringLiteral("zh_TW");
+    QCOMPARE(protection->text(), (traditional ? QStringLiteral("優先維持桌面流暢") : QStringLiteral("优先保证桌面流畅")));
+    QVERIFY(protection->toolTip().startsWith(traditional ? QStringLiteral("算繪餘裕不足時") : QStringLiteral("渲染余量不足时")));
+}
+
+void ConfigTests::frameRatePresetsAndCustomPersist()
+{
+    const KPluginMetaData metadata(QStringLiteral(BA_CLICK_FX_CONFIG_PLUGIN_PATH));
+    KConfigGroup group(KSharedConfig::openConfig(QStringLiteral("kwinrc")),
+                             QStringLiteral("Effect-ba-click-fx"));
+    const auto createModule = [&] {
+        return std::unique_ptr<KCModule>(KPluginFactory::instantiatePlugin<KCModule>(metadata).plugin);
+    };
+    auto module = createModule();
+    QVERIFY(module);
+    module->load();
+    auto *preset = module->widget()->findChild<QComboBox *>(QStringLiteral("frameRateLimitComboBox"));
+    auto *custom = module->widget()->findChild<QSpinBox *>(QStringLiteral("customFrameRateSpinBox"));
+    auto *background = module->widget()->findChild<QCheckBox *>(QStringLiteral("skipBackgroundCheckBox"));
+    auto *protection = module->widget()->findChild<QCheckBox *>(QStringLiteral("protectDesktopCheckBox"));
+    QVERIFY(preset && custom && background && protection);
+    QVERIFY(protection->isChecked());
+    QVERIFY(!background->isChecked());
+    QVERIFY(background->isEnabled());
+    QVERIFY(!module->widget()->findChild<QCheckBox *>(QStringLiteral("linearBlendingCheckBox")));
+    QCOMPARE(preset->currentData().toInt(), 0);
+    QVERIFY(custom->isHidden());
+    for (int fps : {30, 60, 120}) {
+        QVERIFY(preset->findData(fps) >= 0);
+        preset->setCurrentIndex(preset->findData(fps));
+        QTRY_COMPARE(m_effects.lastPreview.value(QStringLiteral("frameRateLimit")).toInt(-1), fps);
+    }
+    preset->setCurrentIndex(preset->findData(-1));
+    QVERIFY(!custom->isHidden());
+    custom->setValue(90);
+    background->setChecked(true);
+    protection->setChecked(false);
+    QTRY_COMPARE(m_effects.lastPreview.value(QStringLiteral("frameRateLimit")).toInt(-1), 90);
+    QTRY_VERIFY(m_effects.lastPreview.value(QStringLiteral("skipBackground")).toBool());
+    QTRY_VERIFY(!m_effects.lastPreview.value(QStringLiteral("protectDesktop")).toBool(true));
+    module->save();
+    QCOMPARE(group.readEntry("FrameRateLimit", -1), 90);
+    QVERIFY(group.readEntry("SkipBackground", false));
+    QVERIFY(!group.readEntry("ProtectDesktop", true));
+    module.reset();
+
+    module = createModule();
+    QVERIFY(module);
+    module->load();
+    preset = module->widget()->findChild<QComboBox *>(QStringLiteral("frameRateLimitComboBox"));
+    custom = module->widget()->findChild<QSpinBox *>(QStringLiteral("customFrameRateSpinBox"));
+    background = module->widget()->findChild<QCheckBox *>(QStringLiteral("skipBackgroundCheckBox"));
+    protection = module->widget()->findChild<QCheckBox *>(QStringLiteral("protectDesktopCheckBox"));
+    QVERIFY(background && background->isChecked());
+    QVERIFY(protection && !protection->isChecked());
+    QCOMPARE(preset->currentData().toInt(), -1);
+    QCOMPARE(custom->value(), 90);
+    module->defaults();
+    QCOMPARE(preset->currentData().toInt(), 0);
+    QVERIFY(!background->isChecked());
+    QVERIFY(background->isEnabled());
+    QVERIFY(protection->isChecked());
+    QTRY_COMPARE(m_effects.lastPreview.value(QStringLiteral("frameRateLimit")).toInt(-1), 0);
+    QTRY_VERIFY(!m_effects.lastPreview.value(QStringLiteral("skipBackground")).toBool());
+    QTRY_VERIFY(m_effects.lastPreview.value(QStringLiteral("protectDesktop")).toBool());
+    module.reset();
+    QTRY_COMPARE(m_effects.lastPreview.value(QStringLiteral("frameRateLimit")).toInt(-1), 90);
+    QTRY_VERIFY(m_effects.lastPreview.value(QStringLiteral("skipBackground")).toBool());
+    QTRY_VERIFY(!m_effects.lastPreview.value(QStringLiteral("protectDesktop")).toBool(true));
+
+    // Older configs could save both options. Keep the previously active mode
+    // and retire the obsolete entry when the new settings are applied.
+    group.writeEntry("LinearBlending", true);
+    group.sync();
+    module = createModule();
+    QVERIFY(module);
+    module->load();
+    background = module->widget()->findChild<QCheckBox *>(QStringLiteral("skipBackgroundCheckBox"));
+    QVERIFY(background && background->isEnabled() && !background->isChecked());
+    background->setChecked(true);
+    module->save();
+    QVERIFY(group.readEntry("SkipBackground", false));
+    QVERIFY(!group.hasKey("LinearBlending"));
 }
 
 void ConfigTests::triggerButtonsSavePreviewCancelAndDefaults()

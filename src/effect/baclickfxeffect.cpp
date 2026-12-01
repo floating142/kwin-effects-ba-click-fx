@@ -13,10 +13,16 @@
 #include <core/renderviewport.h>
 #include <core/backendoutput.h>
 #include <core/output.h>
+#ifdef BA_CLICK_FX_KWIN_LEGACY_PAINTSCREEN
+#include <core/renderloop.h>
+#else
+#include <core/renderbackend.h>
+#endif
 #include <effect/effecthandler.h>
 #include <opengl/glshader.h>
 #include <opengl/glvertexbuffer.h>
 #include <opengl/glshadermanager.h>
+#include <scene/workspacescene.h>
 #include <window.h>
 #include <workspace.h>
 
@@ -40,6 +46,34 @@ namespace
 {
 
 constexpr auto kAutoTrailIdleTimeout = std::chrono::milliseconds(50);
+constexpr auto kMaxSnapshotHold = std::chrono::milliseconds(80);
+
+std::chrono::steady_clock::time_point frameDeadline(const ScreenPrePaintData &data,
+    std::chrono::nanoseconds viewTarget, std::chrono::steady_clock::time_point started)
+{
+    using namespace std::chrono;
+#ifndef BA_CLICK_FX_KWIN_LEGACY_PAINTSCREEN
+    if (data.frame) {
+        const auto mode = data.frame->presentationMode();
+        if (mode == PresentationMode::Async || mode == PresentationMode::AdaptiveAsync) {
+            // Tearing is presented as soon as possible. Use one refresh interval
+            // as the soft budget because there is no scheduled vblank to meet.
+            return started + data.frame->refreshDuration();
+        }
+        return data.frame->targetPageflipTime();
+    }
+#else
+    const auto *backend = data.screen->backendOutput();
+    if (const auto *loop = backend ? backend->renderLoop() : nullptr) {
+        viewTarget = loop->nextPresentationTimestamp();
+    }
+#endif
+    if (viewTarget > nanoseconds::zero()) {
+        return steady_clock::time_point(viewTarget);
+    }
+    const auto refresh = data.screen->refreshRate();
+    return started + nanoseconds(1'000'000'000'000LL / (refresh ? refresh : 60'000));
+}
 
 constexpr int kDamageTilePx = 64;
 
@@ -178,6 +212,14 @@ void appendTrailDamage(QList<Rect> &rects, const TrailStream &stream, double pad
 
 BaClickFxEffect::BaClickFxEffect()
 {
+    m_frameRepaintTimer.setSingleShot(true);
+    m_frameRepaintTimer.setTimerType(Qt::PreciseTimer);
+    connect(&m_frameRepaintTimer, &QTimer::timeout, this, [this] {
+        if (isActive()) {
+            const QPoint cursor = baclickfx::logicalPixelAt(effects->cursorPos());
+            requestAnimationTick(cursor, effects->screenAt(cursor));
+        }
+    });
     loadConfig();
     loadMeshes();
 
@@ -213,6 +255,9 @@ void BaClickFxEffect::watchOutput(LogicalOutput *screen)
 void BaClickFxEffect::invalidateOutputTargets(LogicalOutput *screen)
 {
     m_gpu.invalidateOutput(screen);
+    m_snapshotOutputs.remove(screen);
+    m_frameBudgets.remove(screen);
+    m_contentRegionsDirty = true;
     if (m_dragging && !m_trails.empty() && m_trails.back().output == screen) {
         m_trails.back().output.clear();
     }
@@ -221,6 +266,8 @@ void BaClickFxEffect::invalidateOutputTargets(LogicalOutput *screen)
 void BaClickFxEffect::releaseRenderDevice(const RenderDevice *device)
 {
     m_gpu.releaseDevice(device);
+    m_snapshotOutputs.clear();
+    m_frameBudgets.clear();
 }
 
 bool BaClickFxEffect::supported()
@@ -278,6 +325,11 @@ void BaClickFxEffect::loadConfig()
     m_logLevel = static_cast<def::LogLevel>(std::clamp(
         configuredLogLevel, int(def::LogLevel::Off), int(def::LogLevel::Verbose)));
     m_debugDamage = group.readEntry(def::kDebugDamage, def::kDebugDamageDefault);
+    setFrameRateLimit(group.readEntry(def::kFrameRateLimit, def::kFrameRateLimitDefault));
+    setProtectDesktop(group.readEntry(def::kProtectDesktop, def::kProtectDesktopDefault));
+    setSkipBackground(def::migratedSkipBackground(
+        group.readEntry(def::kSkipBackground, def::kSkipBackgroundDefault),
+        group.readEntry(def::kLegacyLinearBlending, false)));
 
     // 运行时限制与配置页控件共用 baclickfxdefaults.h 中的取值范围。
     m_timeScale = baclickfx::clamp(group.readEntry(def::kTimeScale, def::kTimeScaleDefault),
@@ -393,11 +445,17 @@ bool BaClickFxEffect::isActive() const
         || !m_instances.empty() || !m_bursts.empty() || !m_trails.empty();
 }
 
+bool BaClickFxEffect::blocksDirectScanout() const
+{
+    return m_blocksDirectScanout;
+}
+
 bool BaClickFxEffect::needsAnimationFrame() const
 {
     return !m_pendingClicks.empty() || !m_instances.empty() || !m_bursts.empty()
         || std::ranges::any_of(m_trails, [](const TrailSession &session) {
-            return !session.stream.empty() || (session.active && session.firstSamplePending);
+            return !session.stream.empty() || !session.motion.empty()
+                || (session.active && session.firstSamplePending);
         });
 }
 
@@ -430,7 +488,7 @@ QString BaClickFxEffect::debug(const QString &parameter) const
         .arg(m_desktopOnly)
         .arg(m_excludeApplications)
         .arg(m_excludedApplications.size())
-        + QStringLiteral(" triggerButtons=%1").arg(m_triggerButtons.toInt());
+        + QStringLiteral(" triggerButtons=%1 frameRateLimit=%2").arg(m_triggerButtons.toInt()).arg(m_frameRateLimit);
     if (parameter.compare(QStringLiteral("log"), Qt::CaseInsensitive) == 0
         && logsInstances()) {
         qCInfo(KWIN_BA_CLICK_FX) << "日志测试" << status;
@@ -448,7 +506,12 @@ QString BaClickFxEffect::debug(const QString &parameter) const
         return QString::fromUtf8(QJsonDocument(outputs).toJson(QJsonDocument::Compact));
     }
     if (parameter.compare(QStringLiteral("diagnostics"), Qt::CaseInsensitive) == 0) {
+        std::size_t trailPoints = 0;
+        for (const auto &trail : m_trails) {
+            trailPoints += trail.stream.points().size();
+        }
         QStringList outputs;
+        QStringList outputFrames;
         for (const LogicalOutput *out : effects->screens()) {
             if (!out) continue;
             const Rect geometry = out->geometry();
@@ -456,15 +519,18 @@ QString BaClickFxEffect::debug(const QString &parameter) const
                                .arg(geometry.width()).arg(geometry.height())
                                .arg(geometry.x()).arg(geometry.y())
                                .arg(out->scale(), 0, 'f', 2));
+            const auto frame = m_frameBudgets.constFind(out);
+            if (frame != m_frameBudgets.cend()) {
+                outputFrames.append(QStringLiteral("%1:draws=%2:budget=%3:busy=%4:visible=%5:deferred=%6:cached=%7").arg(out->name())
+                    .arg(frame->draws).arg(frame->budgetSkips).arg(frame->gpuBusySkips).arg(frame->visibleSkips)
+                    .arg(frame->deferredUpdates).arg(frame->cachedDraws));
+            }
         }
         const QString assetRoot = QStandardPaths::locate(
             QStandardPaths::GenericDataLocation,
             QStringLiteral("kwin/effects/ba-click-fx/assets"),
             QStandardPaths::LocateDirectory);
-        const QString shaderRoot = QStandardPaths::locate(
-            QStandardPaths::GenericDataLocation,
-            QStringLiteral("kwin/effects/ba-click-fx/shader"),
-            QStandardPaths::LocateDirectory);
+        const QString shaderRoot = QStringLiteral(":/kwin/effects/ba-click-fx/shader");
         return QStringLiteral("event=diagnostics build=%1 kwin_version=\"%2\" "
                               "log_level=%3 gpu_ready=%4 active=%5 outputs=\"%6\" "
                               "asset_root=\"%7\" shader_root=\"%8\" %9 "
@@ -480,13 +546,25 @@ QString BaClickFxEffect::debug(const QString &parameter) const
             .arg(m_skipGpu).arg(m_skipTarget).arg(m_skipImport)
             .arg(m_enableClick).arg(m_disableOnFullscreen)
             .arg(m_desktopOnly).arg(m_excludeApplications).arg(m_excludedApplications.size())
-            + QStringLiteral(" trigger_buttons=%1").arg(m_triggerButtons.toInt());
+            + QStringLiteral(" trigger_buttons=%1 frame_rate_limit=%2 animation_ticks=%3 "
+                             "overlay_draws=%4 skip_frame_budget=%5 trail_points=%6 skip_gpu_busy=%7")
+                  .arg(m_triggerButtons.toInt()).arg(m_frameRateLimit).arg(m_animationTicks)
+                  .arg(m_overlayDraws).arg(m_skipFrameBudget).arg(trailPoints).arg(m_skipGpuBusy)
+            + QStringLiteral(" effective_frame_rate_limit=%1 output_frames=\"%2\" skip_background=%3 linear_blending=%4 protect_desktop=%5")
+                  .arg(animationFrameRate(effects->screenAt(baclickfx::logicalPixelAt(effects->cursorPos()))))
+                  .arg(outputFrames.join(QLatin1Char(','))).arg(m_skipBackground).arg(!m_skipBackground)
+                  .arg(m_protectDesktop);
     }
     return status;
 }
 
 void BaClickFxEffect::applyPreview(const QJsonObject &obj)
 {
+    if (obj.contains(QStringLiteral("frameRateLimit"))) {
+        setFrameRateLimit(obj.value(QStringLiteral("frameRateLimit")).toInt());
+    }
+    setProtectDesktop(obj.value(QStringLiteral("protectDesktop")).toBool(m_protectDesktop));
+    setSkipBackground(obj.value(QStringLiteral("skipBackground")).toBool(m_skipBackground));
     if (obj.contains(QStringLiteral("timeScale"))) {
         m_timeScale = baclickfx::clamp(
             obj.value(QStringLiteral("timeScale")).toDouble(),
@@ -544,6 +622,119 @@ void BaClickFxEffect::applyPreview(const QJsonObject &obj)
     refreshSubsystems(effects->cursorPos());
 }
 
+void BaClickFxEffect::setFrameRateLimit(int fps)
+{
+    fps = baclickfx::defaults::normalizedFrameRateLimit(fps);
+    if (fps == m_frameRateLimit) {
+        return;
+    }
+    m_frameRateLimit = fps;
+    m_frameClock.resetDeadline();
+    m_frameRepaintTimer.stop();
+    for (auto &snapshot : m_snapshotOutputs) {
+        m_lastPainted += snapshot.painted;
+        snapshot.current = false;
+    }
+    m_otherOutputRepaint = {};
+    if (needsAnimationFrame()) {
+        requestInputRepaint(effects->cursorPos());
+    }
+}
+
+void BaClickFxEffect::setProtectDesktop(bool enabled)
+{
+    if (m_protectDesktop == enabled) {
+        return;
+    }
+    m_protectDesktop = enabled;
+    m_adaptiveRate = {};
+    const QPointF cursor = effects->cursorPos();
+    m_frameClock.setLimit(animationFrameRate(effects->screenAt(baclickfx::logicalPixelAt(cursor))));
+    m_frameClock.resetDeadline();
+    m_frameRepaintTimer.stop();
+    if (needsAnimationFrame()) {
+        requestInputRepaint(cursor);
+    }
+}
+
+void BaClickFxEffect::setSkipBackground(bool skip)
+{
+    if (m_skipBackground == skip) {
+        return;
+    }
+    m_skipBackground = skip;
+    // Rebuild the composited snapshot on the next paint without restarting motion.
+    m_contentRegionsDirty = true;
+    if (needsAnimationFrame()) {
+        requestInputRepaint(effects->cursorPos());
+    }
+}
+
+int BaClickFxEffect::animationFrameRate(const LogicalOutput *screen) const
+{
+    const int refresh = screen ? int(screen->refreshRate()) : 0;
+    const int limit = m_protectDesktop ? m_adaptiveRate.limit(m_frameRateLimit, refresh) : m_frameRateLimit;
+    return refresh > 0 && refresh <= limit * 1000 ? 0 : limit;
+}
+
+void BaClickFxEffect::requestInputRepaint(const QPointF &position)
+{
+    if (!m_dragIdle && m_frameClock.nextTick()) {
+        scheduleAnimationRepaint();
+        return;
+    }
+    effects->addRepaint(Rect(baclickfx::logicalPixelAt(position), QSize(1, 1)));
+}
+
+void BaClickFxEffect::scheduleAnimationRepaint()
+{
+    using namespace std::chrono;
+    const QPoint cursor = baclickfx::logicalPixelAt(effects->cursorPos());
+    const auto *screen = effects->screenAt(cursor);
+    m_frameClock.setLimit(animationFrameRate(screen));
+    if (const auto next = m_frameClock.nextTick()) {
+        const auto now = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch());
+        const auto refresh = screen ? screen->refreshRate() : 0;
+        // Wake ahead of the target vblank. If that paint was early, wait
+        // until the deadline for the next request.
+        const auto lead = nanoseconds(500'000'000'000 / (refresh ? refresh : 60'000));
+        const auto wake = now < *next - lead ? *next - lead : *next;
+        if (wake > now) {
+            const auto delay = ceil<milliseconds>(wake - now);
+            if (!m_frameRepaintTimer.isActive() || m_frameRepaintTimer.remainingTimeAsDuration() > delay) {
+                m_frameRepaintTimer.start(delay);
+            }
+            return;
+        }
+    }
+    m_frameRepaintTimer.stop();
+    requestAnimationTick(cursor, screen);
+}
+
+Rect BaClickFxEffect::animationWakeRect(const QPoint &cursor, const LogicalOutput *screen) const
+{
+    QPoint repaint = cursor;
+    if (screen) {
+        const auto snapshot = m_snapshotOutputs.constFind(screen);
+        if (snapshot != m_snapshotOutputs.cend() && snapshot->painted.contains(cursor)) {
+            const Rect geometry = screen->geometry();
+            repaint = geometry.topLeft();
+            if (snapshot->painted.contains(repaint)) {
+                // Wake the same output without repainting a piece of the
+                // overlay on frames that only probe the next animation tick.
+                const Region outside = Region(geometry).subtracted(snapshot->painted);
+                repaint = outside.isEmpty() ? cursor : outside.rects().front().topLeft();
+            }
+        }
+    }
+    return Rect(repaint, QSize(1, 1));
+}
+
+void BaClickFxEffect::requestAnimationTick(const QPoint &cursor, const LogicalOutput *screen)
+{
+    effects->addRepaint(animationWakeRect(cursor, screen));
+}
+
 void BaClickFxEffect::setTriggerButtons(int buttons)
 {
     const auto triggers = baclickfx::normalizedTriggerButtons(buttons);
@@ -593,7 +784,7 @@ void BaClickFxEffect::retireTrails()
             baclickfx::clamp(session.trailParams.lifetimeSec / session.timeScale, 0.001, 60.0));
     }
     std::erase_if(m_trails, [](const TrailSession &session) {
-        return !session.active && session.stream.empty();
+        return !session.active && session.stream.empty() && session.motion.empty();
     });
 }
 
@@ -679,14 +870,18 @@ bool BaClickFxEffect::isWindowExcluded(const Window *window) const
     return false;
 }
 
-bool BaClickFxEffect::isEffectAllowedAt(const QPointF &pos, InputPhase phase) const
+bool BaClickFxEffect::isEffectAllowedAt(const QPointF &pos, InputPhase phase,
+                                      std::optional<Window *> *cachedHit) const
 {
     const bool heldMotion = phase == InputPhase::HeldMotion;
     if (!m_disableOnFullscreen && (heldMotion || (!m_desktopOnly && !m_excludeApplications))) {
         return true;
     }
 
-    Window *window = inputWindowAt(pos);
+    Window *window = cachedHit && cachedHit->has_value() ? **cachedHit : inputWindowAt(pos);
+    if (cachedHit) {
+        *cachedHit = window;
+    }
     if (m_disableOnFullscreen && window && window->isFullScreen()) {
         return false;
     }
@@ -731,6 +926,7 @@ void BaClickFxEffect::startDrag(const QPointF &pos, bool awaitFirstSample)
     m_dragSerial++;
 
     TrailSession session;
+    session.startPosition = pos;
     session.output = effects->screenAt(baclickfx::logicalPixelAt(pos));
     session.timeScale = m_timeScale;
     session.trailParams = m_subsystems.trail;
@@ -747,16 +943,6 @@ void BaClickFxEffect::startDrag(const QPointF &pos, bool awaitFirstSample)
 
 void BaClickFxEffect::updateDrag(const QPointF &pos, double elapsed, LogicalOutput *output)
 {
-    if (!m_dragging) {
-        return;
-    }
-    // 呈现帧也要检查过滤规则，窗口可能在两次指针事件之间进入全屏。
-    const InputPhase phase = m_autoTrailSession ? InputPhase::Trigger : InputPhase::HeldMotion;
-    if (m_pressSuppressed || !isEffectAllowedAt(pos, phase)) {
-        endDrag();
-        return;
-    }
-
     TrailSession *session = !m_trails.empty() && m_trails.back().active
         ? &m_trails.back()
         : nullptr;
@@ -776,7 +962,7 @@ void BaClickFxEffect::updateDrag(const QPointF &pos, double elapsed, LogicalOutp
         // Unity 在创建特效的 Update 内先定位再播放，首个位置直接作为轨迹起点。
         session->firstSamplePending = false;
         m_lastDrag = pos;
-        if (trailEnabled()) {
+        if (trailEnabled() && session->stream.empty()) {
             session->stream.beginStroke(pos, session->trailParams.worldUnitPx);
         }
     }
@@ -804,21 +990,11 @@ void BaClickFxEffect::updateDrag(const QPointF &pos, double elapsed, LogicalOutp
     }
     if (session && trailEnabled()) {
         TrailStream &stream = session->stream;
-        // Unity 每帧至多追加一个端点，阈值比较基于最近存储点的直线距离。
-        if (stream.empty()) {
-            if (moved) {
-                stream.beginStroke(pos, session->trailParams.worldUnitPx);
-            }
-        } else if (stream.head() != pos) {
-            const QPointF last = stream.points().back().pos;
-            const QPointF delta = pos - last;
+        if ((stream.empty() && moved) || (!stream.empty() && stream.head() != pos)) {
             const double minStep = std::max(1e-3, session->trailParams.minVertexDistancePx);
-            if (QPointF::dotProduct(delta, delta) > minStep * minStep) {
-                stream.addSegment(last, pos, session->trailParams.worldUnitPx);
-            } else {
+            if (!stream.sampleMotion(pos, session->trailParams.worldUnitPx, minStep)) {
                 ++m_inputMerged;
             }
-            stream.setHead(pos, session->trailParams.worldUnitPx);
         }
     }
 
@@ -866,9 +1042,63 @@ void BaClickFxEffect::updateDrag(const QPointF &pos, double elapsed, LogicalOutp
     m_lastDrag = pos;
 }
 
+void BaClickFxEffect::queueTrailMotion(const QPointF &pos)
+{
+    if (!trailEnabled() || m_trails.empty() || !m_trails.back().active) {
+        return;
+    }
+    auto &pending = m_trails.back().motion;
+    if (!pending.empty() && pending.back().position == pos) {
+        return;
+    }
+    // Bound the backlog at the same scale as the visible trail. Keep the
+    // most recent motion if KWin is stalled for more than a trail lifetime.
+    if (pending.size() == 1000) {
+        pending.pop_front();
+    }
+    pending.push_back({pos, std::chrono::steady_clock::now()});
+}
+
+void BaClickFxEffect::flushTrailMotion(double elapsed)
+{
+    const auto now = std::chrono::steady_clock::now();
+    for (auto &session : m_trails) {
+        if (session.motion.empty()) {
+            continue;
+        }
+        const auto age = [now, elapsed](const TrailMotion &motion) {
+            return std::clamp(std::chrono::duration<double>(now - motion.timestamp).count(), 0.0, elapsed);
+        };
+        auto *output = session.output.data();
+        double unit = session.trailParams.worldUnitPx;
+        double minStep = session.trailParams.minVertexDistancePx;
+        if (session.stream.empty() && session.firstSamplePending) {
+            session.stream.beginStroke(session.startPosition, unit, age(session.motion.front()));
+        }
+        for (const auto &motion : session.motion) {
+            if (m_outputScaleEnabled) {
+                auto *current = effects->screenAt(baclickfx::logicalPixelAt(motion.position));
+                if (current != output) {
+                    const auto size = outputSizeForPos(motion.position);
+                    const auto trail = baclickfx::buildSubsystemMap(session.timeScale,
+                        outputScaleForPos(motion.position), size.height(), size.width()).trail;
+                    unit = trail.worldUnitPx;
+                    minStep = trail.minVertexDistancePx;
+                    output = current;
+                }
+            }
+            if (session.stream.head() != motion.position
+                && !session.stream.sampleMotion(motion.position, unit, std::max(1e-3, minStep), age(motion))) {
+                ++m_inputMerged;
+            }
+        }
+        session.motion.clear();
+    }
+}
+
 void BaClickFxEffect::handlePointerMotion(const QPointF &position)
 {
-    // 原生事件及时更新全屏过滤；几何和粒子发射统一在输出帧中处理。
+    // 原生事件记录轨迹，几何和粒子发射在输出帧中处理。
     if (!m_dragging) {
         return;
     }
@@ -880,8 +1110,11 @@ void BaClickFxEffect::handlePointerMotion(const QPointF &position)
     ++m_inputEvents;
     if (!isEffectAllowedAt(position, m_autoTrailSession ? InputPhase::Trigger : InputPhase::HeldMotion)) {
         endDrag();
-    } else if (m_dragIdle && position != m_lastDrag && (trailEnabled() || m_enableDistanceEmitter)) {
-        effects->addRepaint(Rect(baclickfx::logicalPixelAt(position), QSize(1, 1)));
+    } else {
+        queueTrailMotion(position);
+        if (m_dragIdle && position != m_lastDrag && (trailEnabled() || m_enableDistanceEmitter)) {
+            requestInputRepaint(position);
+        }
     }
     if (logsFrames()) {
         m_inputCpuMsSinceLog += std::chrono::duration<double, std::milli>(
@@ -955,6 +1188,8 @@ void BaClickFxEffect::updateContentRegions()
         m_burstBounds.push_back(triBurstBounds(inst.center, inst.burst));
         appendDamageRect(letterBoxRects, m_burstBounds.back());
     }
+    QList<Rect> bloomDamageRects = bloomRects;
+    QList<QRect> ribbonBounds;
     // 相邻线段分别加入 Region，避免整条轨迹退化为总包围盒。pad 覆盖 Ribbon、圆角
     // 和端帽的最大半径，因此仍为保守区域。
     for (TrailSession &session : m_trails) {
@@ -965,12 +1200,27 @@ void BaClickFxEffect::updateContentRegions()
         const double pad = std::max(6.0, session.trailParams.widthMultiplier * unit * 5.0);
         m_trailBounds.push_back(session.stream.boundingBox(pad));
         buildTrailStrokes(session.stream, session.trailParams, session.strokes);
-        appendTrailDamage(bloomRects, session.stream, pad);
+        appendTrailDamage(bloomDamageRects, session.stream, pad);
+        for (const StrokeData &stroke : session.strokes) {
+            appendTrailBloomBounds(stroke, ribbonBounds);
+        }
     }
 
-    m_lastBloomSource = Region::fromUnsortedRects(bloomRects);
+    m_lastBloomDamage = Region::fromUnsortedRects(bloomDamageRects);
+    m_lastBloomSource = m_lastBloomDamage;
+    if (!ribbonBounds.isEmpty()) {
+        for (const QRect &bounds : ribbonBounds) {
+            bloomRects.append(Rect(bounds));
+        }
+        const Region source = Region::fromUnsortedRects(bloomRects);
+        // A long diagonal can give a chunk a wide bounding box. Keep the
+        // established sparse region if these boxes would increase coverage.
+        if (source.subtracted(m_lastBloomDamage).isEmpty()) {
+            m_lastBloomSource = source;
+        }
+    }
     m_lastPostBloom = Region::fromUnsortedRects(letterBoxRects);
-    m_lastContent = m_lastBloomSource.united(m_lastPostBloom);
+    m_lastContent = m_lastBloomDamage.united(m_lastPostBloom);
 }
 
 double BaClickFxEffect::bloomPadding() const
@@ -998,6 +1248,7 @@ Region BaClickFxEffect::dirtyRegion() const
 {
     Region dirty;
     Region assigned;
+    const auto views = effects->scene()->views();
     for (const LogicalOutput *out : effects->screens()) {
         if (!out) {
             continue;
@@ -1007,29 +1258,38 @@ Region BaClickFxEffect::dirtyRegion() const
         if (contentOnOutput.isEmpty()) {
             continue;
         }
-        const BackendOutput *backend = out->backendOutput();
-        // 广色域和 HDR 下桌面自身可能贡献辉光，保留原有合成范围。
-        const bool plainSdr = backend && !backend->highDynamicRange()
-            && backend->artificialHdrHeadroom() <= 1.0
-            && !GPURenderer::desktopCanContributeBloom(*backend->layerBlendingColor());
-        const Region onOutput = plainSdr ? m_lastBloomSource.intersected(geometry) : contentOnOutput;
+        const Region onOutput = m_lastBloomDamage.intersected(geometry);
         const QSize devicePx(int(std::lround(geometry.width() * out->scale())),
                              int(std::lround(geometry.height() * out->scale())));
         if (devicePx.isEmpty()) {
             continue;
         }
         if (!onOutput.isEmpty()) {
-            const int pad = int(std::ceil(GPURenderer::bloomReachPx(devicePx, out->scale()))) + 1;
+            Region bloom;
+            for (const RenderView *view : views) {
+                if (view->logicalOutput() == out && qobject_cast<const SceneView *>(view)) {
+                    const auto *backend = view->backendOutput();
+                    if (!backend || !view->renderOffset().isNull() || backend->pixelSize() != view->deviceSize()) {
+                        bloom = {};
+                        break;
+                    }
+                    bloom += GPURenderer::bloomCompositeRegion(m_lastBloomSource,
+                        view->viewport(), view->scale(), view->deviceSize());
+                }
+            }
+            const int pad = bloom.isEmpty()
+                ? int(std::ceil(GPURenderer::bloomReachPx(devicePx, out->scale()))) + 1 : 1;
+            // Also cover particle geometry and keep a fallback when the
+            // scene view's viewport and the output use different grids.
+            dirty += bloom.intersected(geometry);
             for (const Rect &rect : onOutput.rects()) {
                 dirty += rect.grownBy(QMargins(pad, pad, pad, pad)).intersected(geometry);
             }
         }
-        if (plainSdr) {
-            // 最终合成双线性读取 HDR 纹理，保留边缘采样余量。
-            const Region postBloom = m_lastPostBloom.intersected(geometry);
-            for (const Rect &rect : postBloom.rects()) {
-                dirty += rect.grownBy(QMargins(1, 1, 1, 1)).intersected(geometry);
-            }
+        // 在光晕之后绘制的粒子只需要覆盖其几何及取整余量。
+        const Region postBloom = m_lastPostBloom.intersected(geometry);
+        for (const Rect &rect : postBloom.rects()) {
+            dirty += rect.grownBy(QMargins(1, 1, 1, 1)).intersected(geometry);
         }
         assigned += contentOnOutput;
     }
@@ -1063,16 +1323,63 @@ void BaClickFxEffect::resetFrameStats()
     m_outputFrameStats.clear();
 }
 
+bool BaClickFxEffect::OutputSnapshot::canHold(std::chrono::steady_clock::time_point now) const
+{
+    return !painted.isEmpty() && now - renderedAt < kMaxSnapshotHold;
+}
+
 void BaClickFxEffect::prepareScreen(ScreenPrePaintData &data, std::chrono::nanoseconds now)
 {
-    const auto cpuStart = logsFrames() ? std::chrono::steady_clock::now()
-                                     : std::chrono::steady_clock::time_point{};
+    using namespace std::chrono;
+    const auto cpuStart = steady_clock::now();
+    m_blocksDirectScanout = false;
+    auto *budget = data.screen ? &m_frameBudgets[data.screen] : nullptr;
+    const bool protectFrame = m_protectDesktop && budget;
+    if (budget) {
+        if (protectFrame) {
+            budget->deadline = frameDeadline(data, now, cpuStart);
+        }
+        budget->skipped = false;
+        budget->holdSnapshot = false;
+    }
     // 光标所在输出驱动模拟和采样，混合刷新率屏幕的回调不会插入额外发射批次。
     const QPointF cursor = effects->cursorPos();
     LogicalOutput *driver = effects->screenAt(baclickfx::logicalPixelAt(cursor));
+    if (now == std::chrono::nanoseconds::zero()) {
+        now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch());
+    }
+    if (!driver || data.screen == driver) {
+        if (m_protectDesktop) {
+            m_adaptiveRate.recover(cpuStart);
+        }
+        m_frameClock.setLimit(animationFrameRate(driver));
+        const auto snapshot = m_snapshotOutputs.constFind(data.screen);
+        if (protectFrame && !m_contentRegionsDirty && !m_dragIdle && m_pendingClicks.empty()
+            && snapshot != m_snapshotOutputs.cend() && snapshot->current && !snapshot->painted.isEmpty()
+            && m_frameClock.due(now) && m_frameClock.recentlyUpdated(now, kMaxSnapshotHold)) {
+            auto *entry = m_gpu.existing();
+            const bool busy = entry && entry->renderer.overlayPending(data.screen, cpuStart);
+            const auto gpuCost = entry && !busy ? entry->renderer.recentGpuCost(data.screen, false, cpuStart) : nanoseconds{};
+            const auto beforeUpdate = steady_clock::now();
+            if (busy || !baclickfx::overlayFitsFrame(budget->deadline - beforeUpdate,
+                    budget->cpuCosts[false].recent(beforeUpdate), gpuCost, false)) {
+                // Keep the last snapshot. A repaint caused solely by this animation
+                // does not need to erase the current overlay while waiting to update it.
+                m_adaptiveRate.congested(beforeUpdate);
+                m_frameClock.setLimit(animationFrameRate(driver));
+                const auto refresh = data.screen->refreshRate();
+                m_frameClock.deferUntil(now + nanoseconds(1'000'000'000'000LL / (refresh ? refresh : 60'000)));
+                ++budget->deferredUpdates;
+            }
+        }
+    }
+    const int limit = animationFrameRate(driver);
     const auto tick = m_frameClock.take(reinterpret_cast<std::uintptr_t>(data.screen),
-        reinterpret_cast<std::uintptr_t>(driver), now);
+        reinterpret_cast<std::uintptr_t>(driver), now, limit);
     if (tick.accepted) {
+        m_frameRepaintTimer.stop();
+        ++m_animationTicks;
         double elapsed = std::chrono::duration<double>(tick.elapsed).count();
         // 休眠期间没有可见模拟。唤醒时按输出的一个帧间隔初始化发射，
         // 避免把整个静止时段当成一次拖动的发射时间。
@@ -1090,12 +1397,13 @@ void BaClickFxEffect::prepareScreen(ScreenPrePaintData &data, std::chrono::nanos
             endDrag();
         }
         // 每帧按最终光标位置执行发射；输入回调仍会立即停止跨入全屏的手势。
-        if (m_dragging && !isEffectAllowedAt(cursor,
-                m_autoTrailSession ? InputPhase::Trigger : InputPhase::HeldMotion)) {
+        std::optional<Window *> cursorHit;
+        if (m_dragging && (m_pressSuppressed || !isEffectAllowedAt(cursor,
+                m_autoTrailSession ? InputPhase::Trigger : InputPhase::HeldMotion, &cursorHit))) {
             endDrag();
         }
-        if (m_dragIdle && m_dragging && !m_autoTrailSession && cursor != m_lastDrag
-            && trailEnabled() && !m_trails.empty()) {
+        if (m_dragIdle && m_dragging && !m_autoTrailSession && trailEnabled()
+            && !m_trails.empty() && (cursor != m_lastDrag || !m_trails.back().motion.empty())) {
             // 休眠前最后一个静止点已过期。按住拖动重新开始时，以旧位置作为新笔划的起点。
             auto &session = m_trails.back();
             session.stream.beginStroke(m_lastDrag, session.trailParams.worldUnitPx);
@@ -1103,12 +1411,13 @@ void BaClickFxEffect::prepareScreen(ScreenPrePaintData &data, std::chrono::nanos
         for (TrailSession &session : m_trails) {
             session.stream.advanceTime(trailElapsed);
         }
+        flushTrailMotion(trailElapsed);
         const bool firstDragSample = m_dragging && !m_trails.empty()
             && m_trails.back().firstSamplePending;
         for (const PendingClick &click : m_pendingClicks) {
             const bool followsFrameCursor = firstDragSample && !m_autoTrailSession
                 && click.firstSampleSerial == m_dragSerial
-                && isEffectAllowedAt(cursor);
+                && isEffectAllowedAt(cursor, InputPhase::Trigger, &cursorHit);
             spawn(followsFrameCursor ? cursor : click.position);
         }
         m_pendingClicks.clear();
@@ -1128,24 +1437,69 @@ void BaClickFxEffect::prepareScreen(ScreenPrePaintData &data, std::chrono::nanos
     // 仅申请特效覆盖区域，避免无关窗口参与重合成。
     //
     // 缓存本帧区域供 paintScreen() 使用，确保 KWin 重绘申请与最终合成基于同一快照。
-    if (tick.accepted || m_contentRegionsDirty) {
+    const bool updateGeometry = tick.accepted || m_contentRegionsDirty;
+    if (updateGeometry) {
         updateContentRegions();
         m_contentRegionsDirty = false;
-    }
-    m_lastDirty = dirtyRegion();
-
-    // KWin 重绘区为当前区域与上一帧区域的并集。当前区域收缩时，并集中的差集由场景
-    // 重绘为背景，而插件仅在 m_lastDirty 内执行最终合成。
-    Region repaint = m_lastDirty;
-    if (m_paintedLastFrame && !m_lastPainted.isEmpty()) {
-        repaint += m_lastPainted;
+        m_lastDirty = dirtyRegion();
     }
 
-    // beginFrame 的稀疏背景导入要用这个并集（见 m_lastClearArea 的注释）。
-    m_lastClearArea = repaint;
-
-    if (!repaint.isEmpty()) {
-        data.paint += repaint;
+    if (data.screen) {
+        const Rect output = data.screen->geometry();
+        if (updateGeometry) {
+            for (auto &snapshot : m_snapshotOutputs) {
+                snapshot.current = false;
+            }
+            // Each affected output requests its full damage during its own
+            // pre-paint, once it knows whether it can present the new snapshot.
+            for (const auto *screen : effects->screens()) {
+                if (!screen || screen == data.screen) {
+                    continue;
+                }
+                const auto geometry = screen->geometry();
+                const auto snapshot = m_snapshotOutputs.constFind(screen);
+                if (m_lastDirty.intersects(geometry)
+                    || (snapshot != m_snapshotOutputs.cend() && !snapshot->painted.isEmpty())) {
+                    m_otherOutputRepaint += animationWakeRect(geometry.topLeft(), screen);
+                }
+            }
+        }
+        const auto previous = m_snapshotOutputs.constFind(data.screen);
+        const bool reuseBloom = previous != m_snapshotOutputs.cend() && previous->current;
+        m_blocksDirectScanout = m_lastContent.intersects(output);
+        if (protectFrame && m_blocksDirectScanout && !reuseBloom) {
+            const auto beforeCheck = steady_clock::now();
+            auto *entry = m_gpu.existing();
+            const bool gpuBusy = entry && entry->renderer.overlayPending(data.screen, beforeCheck);
+            const auto gpuCost = entry && !gpuBusy ? entry->renderer.recentGpuCost(data.screen, false, beforeCheck)
+                                                  : nanoseconds{};
+            const auto beforePaint = steady_clock::now();
+            if (gpuBusy || !baclickfx::overlayFitsFrame(budget->deadline - beforePaint,
+                    budget->cpuCosts[false].recent(beforePaint), gpuCost, false)) {
+                if (previous != m_snapshotOutputs.cend() && previous->canHold(beforePaint)) {
+                    // Add no effect damage. A desktop repaint can still reuse
+                    // the cached overlay in the smaller region it touches.
+                    budget->holdSnapshot = true;
+                    m_adaptiveRate.congested(beforePaint);
+                    return;
+                }
+                // Clear the previous overlay once. Application damage still
+                // proceeds through the normal paint chain.
+                const auto snapshot = m_snapshotOutputs.take(data.screen);
+                data.paint += snapshot.painted;
+                m_blocksDirectScanout = false;
+                recordSkippedOverlay(data.screen, gpuBusy, !snapshot.painted.isEmpty() && !snapshot.interrupted);
+                return;
+            }
+        }
+        if (!reuseBloom) {
+            const Region old = previous == m_snapshotOutputs.cend() ? Region{} : previous->painted;
+            data.paint += m_lastDirty.intersected(output).united(old);
+        }
+    } else {
+        // KWin clears the part of the preceding effect that has disappeared.
+        m_blocksDirectScanout = !m_lastContent.isEmpty();
+        data.paint += m_paintedLastFrame ? m_lastDirty.united(m_lastPainted) : m_lastDirty;
     }
 
     if (logsFrames()) {
@@ -1342,10 +1696,34 @@ void BaClickFxEffect::logFrameStats(GpuRendererCache::Entry &entry, const Render
     resetFrameStats();
 }
 
+void BaClickFxEffect::recordSkippedOverlay(const LogicalOutput *screen, bool gpuBusy, bool wasVisible)
+{
+    m_adaptiveRate.congested(std::chrono::steady_clock::now());
+    ++(gpuBusy ? m_skipGpuBusy : m_skipFrameBudget);
+    const auto frame = m_frameBudgets.find(screen);
+    if (frame != m_frameBudgets.end()) {
+        frame->skipped = true;
+        ++(gpuBusy ? frame->gpuBusySkips : frame->budgetSkips);
+        frame->visibleSkips += wasVisible;
+    }
+}
+
 void BaClickFxEffect::paintOverlay(const RenderTarget &renderTarget, const RenderViewport &viewport,
                                   const Region &deviceRegion, LogicalOutput *screen)
 {
+    using namespace std::chrono;
+    auto frame = m_frameBudgets.find(screen);
+    const bool hasBudget = frame != m_frameBudgets.end();
+    const bool protectFrame = m_protectDesktop && hasBudget;
+    if (protectFrame && frame->skipped) {
+        return;
+    }
+    const auto snapshot = m_snapshotOutputs.find(screen);
+    const bool reuseBloom = snapshot != m_snapshotOutputs.end() && snapshot->current;
     if (m_instances.empty() && m_bursts.empty() && m_trails.empty()) {
+        if (screen) {
+            m_snapshotOutputs.insert(screen, {{}, true});
+        }
         ++m_skipNoActivity;
         return;
     }
@@ -1357,32 +1735,109 @@ void BaClickFxEffect::paintOverlay(const RenderTarget &renderTarget, const Rende
     const Rect outputLogical(aligned.x(), aligned.y(), aligned.width(), aligned.height());
     if (!m_lastContent.intersects(outputLogical)) {
         ++m_skipNoDamage;
+        if (screen) {
+            m_snapshotOutputs.insert(screen, {{}, true});
+        }
         if (m_debugDamage && m_lastDirty.intersects(outputLogical)) {
             drawDebugDamage(renderTarget, viewport);
         }
         return;
     }
+    if (reuseBloom && deviceRegion.intersected(
+            viewport.mapToDeviceCoordinatesAligned(m_lastDirty.intersected(outputLogical))).isEmpty()) {
+        return;
+    }
 
-    auto *entry = m_gpu.current(currentRenderDevice());
+    auto *entry = m_gpu.existing();
+    const auto skipOverlay = [&](bool gpuBusy) {
+        const auto now = steady_clock::now();
+        const bool hasSnapshot = hasBudget && snapshot != m_snapshotOutputs.end() && !snapshot->painted.isEmpty();
+        const bool touchesOverlay = hasSnapshot && deviceRegion.intersects(
+            viewport.mapToDeviceCoordinatesAligned(snapshot->painted));
+        const bool interrupted = touchesOverlay && !snapshot->interrupted;
+        if (hasSnapshot && snapshot->canHold(now)) {
+            if (!touchesOverlay && frame->holdSnapshot) {
+                return;
+            }
+            if (touchesOverlay && !reuseBloom && !gpuBusy && entry && entry->ready) {
+                const auto gpuCost = entry->renderer.recentGpuCost(screen, true, now);
+                const auto beforeDraw = steady_clock::now();
+                if (baclickfx::overlayFitsFrame(frame->deadline - beforeDraw,
+                        frame->cpuCosts[true].recent(beforeDraw), gpuCost, true)) {
+                    gpuBusy = entry->renderer.overlayPending(screen, beforeDraw);
+                    if (!gpuBusy && entry->renderer.recomposeCachedFrame(renderTarget, viewport, screen,
+                            snapshot->painted, deviceRegion, m_skipBackground)) {
+                        const auto finished = steady_clock::now();
+                        entry->renderer.markOverlaySubmitted(frame->deadline);
+                        frame->cpuCosts[true].sample(finished, duration_cast<nanoseconds>(finished - beforeDraw));
+                        ++frame->cachedDraws;
+                        ++frame->draws;
+                        ++m_overlayDraws;
+                        snapshot->interrupted = false;
+                        m_adaptiveRate.congested(finished);
+                        return;
+                    }
+                }
+            }
+            if (touchesOverlay) {
+                // A scene repaint may have replaced just part of the overlay.
+                // Keep the footprint until a fresh snapshot can repair it.
+                snapshot->current = false;
+                snapshot->interrupted = true;
+            }
+        } else if (hasSnapshot) {
+            m_otherOutputRepaint += snapshot->painted;
+            m_snapshotOutputs.erase(snapshot);
+        }
+        recordSkippedOverlay(screen, gpuBusy, interrupted);
+    };
+    const auto beforeSetup = steady_clock::now();
+    if (protectFrame && (frame->holdSnapshot || !baclickfx::overlayFitsFrame(frame->deadline - beforeSetup,
+            frame->cpuCosts[reuseBloom].recent(beforeSetup), {}, reuseBloom))) {
+        skipOverlay(false);
+        return;
+    }
+
+    if (m_protectDesktop && entry && entry->renderer.overlayPending(screen, beforeSetup)) {
+        skipOverlay(true);
+        return;
+    }
+    if (!entry) {
+        entry = m_gpu.current(currentRenderDevice());
+    }
     if (!entry || !entry->ready) {
         ++m_skipGpu;
         return;
     }
 
-    if (!logsFrames()) {
-        renderGpu(entry->renderer, renderTarget, viewport, screen, outputRect);
-        if (m_debugDamage) {
-            drawDebugDamage(renderTarget, viewport);
-        }
+    const auto gpuCost = protectFrame ? entry->renderer.recentGpuCost(screen, reuseBloom, beforeSetup)
+                                      : nanoseconds{};
+    const auto beforeDraw = steady_clock::now();
+    if (protectFrame && !baclickfx::overlayFitsFrame(frame->deadline - beforeDraw,
+            frame->cpuCosts[reuseBloom].recent(beforeDraw), gpuCost, reuseBloom)) {
+        skipOverlay(false);
         return;
     }
 
-    // 帧统计级别下测量 paintScreen() 的 CPU 墙钟时间。
-    const auto t0 = std::chrono::steady_clock::now();
-    renderGpu(entry->renderer, renderTarget, viewport, screen, outputRect);
-    const double cpuMs =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    logFrameStats(*entry, viewport, deviceRegion, screen, cpuMs);
+    const bool rendered = renderGpu(entry->renderer, renderTarget, viewport, screen,
+                                    outputRect, deviceRegion, reuseBloom);
+    const auto finished = steady_clock::now();
+    const auto cpuCost = duration_cast<nanoseconds>(finished - beforeDraw);
+    if (rendered) {
+        if (m_protectDesktop) {
+            entry->renderer.markOverlaySubmitted(hasBudget ? frame->deadline : steady_clock::time_point::max());
+        }
+        ++m_overlayDraws;
+        if (hasBudget) {
+            ++frame->draws;
+            if (protectFrame && !entry->renderer.frameAllocatedTargets()) {
+                frame->cpuCosts[reuseBloom].sample(finished, cpuCost);
+            }
+        }
+    }
+    if (logsFrames()) {
+        logFrameStats(*entry, viewport, deviceRegion, screen, duration<double, std::milli>(cpuCost).count());
+    }
     if (m_debugDamage) {
         drawDebugDamage(renderTarget, viewport);
     }
@@ -1462,7 +1917,7 @@ void BaClickFxEffect::drawDebugDamage(const RenderTarget &renderTarget,
 
 bool BaClickFxEffect::renderGpu(GPURenderer &gpu, const RenderTarget &renderTarget,
                                 const RenderViewport &viewport, const LogicalOutput *screen,
-                                const QRectF &outputRect)
+                                const QRectF &outputRect, const Region &deviceDamage, bool reuseBloom)
 {
     using CpuClock = std::chrono::steady_clock;
     auto phaseStart = logsFrames() ? CpuClock::now() : CpuClock::time_point{};
@@ -1495,14 +1950,20 @@ bool BaClickFxEffect::renderGpu(GPURenderer &gpu, const RenderTarget &renderTarg
     Q_ASSERT(m_clickTriBounds.size() == m_instances.size());
     Q_ASSERT(m_burstBounds.size() == m_bursts.size());
 
-    // 背景导入使用 m_lastClearArea，以覆盖当前 dirty 之外的上一帧粒子。导入失败时
-    // 跳过当前帧，避免将未初始化的私有 HDR 内容覆盖到屏幕。
-    if (!gpu.beginFrame(renderTarget, viewport, m_lastClearArea)) {
+    // KWin 负责清理上一帧已消失的光晕。背景采样只发生在光晕预筛选阶段。
+    if (!gpu.beginFrame(renderTarget, viewport, m_lastDirty, m_lastBloomSource, m_lastPostBloom,
+                        &deviceDamage, reuseBloom, m_skipBackground)) {
         ++m_skipImport;
         m_lastSetupCpuMs = phaseMs();
         return false;
     }
     m_lastSetupCpuMs = phaseMs();
+    if (gpu.reusesParticleLayer()) {
+        const bool bloomOk = gpu.updateBloom(renderTarget);
+        gpu.endFrame(renderTarget, viewport, m_lastDirty, bloomOk);
+        m_lastFinishCpuMs = phaseMs();
+        return true;
+    }
 
     // 原始材质队列：Trail / Ring / MeshTri = 4499；Ring3 / Ring4 = 4550。
     for (std::size_t i = 0; i < m_trails.size(); i++) {
@@ -1533,7 +1994,7 @@ bool BaClickFxEffect::renderGpu(GPURenderer &gpu, const RenderTarget &renderTarg
     }
     // 原版 LetterBox（Ring3 / Ring4）在 UI Bloom 之后绘制。
     m_lastParticleCpuMs = phaseMs();
-    const bool bloomOk = gpu.updateBloom(renderTarget, m_lastBloomSource);
+    const bool bloomOk = gpu.updateBloom(renderTarget);
     m_lastFinishCpuMs = phaseMs();
     for (std::size_t i = 0; i < m_instances.size(); i++) {
         const ClickInstance &inst = m_instances[i];
@@ -1552,10 +2013,13 @@ bool BaClickFxEffect::renderGpu(GPURenderer &gpu, const RenderTarget &renderTarg
 
     gpu.endFrame(renderTarget, viewport, m_lastDirty, bloomOk);
     m_lastFinishCpuMs += phaseMs();
-    m_paintedLastFrame = true;
-    // 保存本帧合成区域，下一帧将其并入 KWin 重绘区以清除收缩后的差集。只保存最近
-    // 一帧，避免历史区域持续扩大最终合成范围。
-    m_lastPainted = m_lastDirty;
+    if (!reuseBloom) {
+        m_paintedLastFrame = true;
+        m_lastPainted = m_lastDirty;
+        if (screen) {
+            m_snapshotOutputs.insert(screen, {m_lastDirty.intersected(screen->geometry()), true, CpuClock::now()});
+        }
+    }
     return true;
 }
 
@@ -1572,25 +2036,33 @@ void BaClickFxEffect::postPaintScreen()
 
     const bool needsFrame = needsAnimationFrame();
     m_dragIdle = m_dragging && !needsFrame;
+    requestRepaint(m_otherOutputRepaint);
+    m_otherOutputRepaint = {};
     if (needsFrame) {
-        requestRepaint(m_lastDirty);
-        // 旧粒子可能只留在另一块屏幕；光标所在输出仍须继续提供呈现时钟。
-        // 已覆盖光标时该点会合并进已有重绘区域。
-        const QPointF cursor = effects->cursorPos();
-        effects->addRepaint(Rect(baclickfx::logicalPixelAt(cursor), QSize(1, 1)));
-    } else if (m_paintedLastFrame) {
+        scheduleAnimationRepaint();
+    } else {
+        m_frameRepaintTimer.stop();
+        m_frameClock.resetDeadline();
+    }
+    if (!needsFrame && m_paintedLastFrame) {
         // 最后一帧：再要一次重绘，把残影擦掉。范围是上一帧真正铺过的那块。
+        for (const auto &snapshot : std::as_const(m_snapshotOutputs)) {
+            m_lastPainted += snapshot.painted;
+        }
         requestRepaint(m_lastPainted);
+        m_snapshotOutputs.clear();
         m_paintedLastFrame = false;
         m_lastPainted = Region();
         m_lastDirty = Region();
         m_lastContent = Region();
+        m_lastBloomDamage = Region();
         m_lastBloomSource = Region();
         m_lastPostBloom = Region();
-        m_lastClearArea = Region();
     }
 
-    if (!isActive()) m_frameClock.reset();
+    if (!isActive()) {
+        m_frameClock.reset();
+    }
     effects->postPaintScreen();
 }
 
@@ -1604,10 +2076,11 @@ void BaClickFxEffect::slotMouseChanged(const QPointF &pos, const QPointF &oldPos
     }
     const auto transition = baclickfx::mouseButtonTransitions(buttons, oldButtons, m_triggerButtons);
     const bool isDown = transition.held;
+    std::optional<Window *> currentHit;
 
     if (transition.startsGesture()) {
         // 桌面/应用许可在按下时锁定，全屏抑制还会在拖动过程中实时检查。
-        m_pressSuppressed = !isEffectAllowedAt(pos);
+        m_pressSuppressed = !isEffectAllowedAt(pos, InputPhase::Trigger, &currentHit);
         if (m_pressSuppressed) {
             // 配置变更或窗口在光标下出现时，可能仍留有 AlwaysTrail 会话。
             // 结束它可确保后续 pointerMotion 不会绕过本次按下的过滤结果。
@@ -1640,7 +2113,7 @@ void BaClickFxEffect::slotMouseChanged(const QPointF &pos, const QPointF &oldPos
     }
 
     if (transition.pressed && !m_pressSuppressed) {
-        if (!isEffectAllowedAt(pos, InputPhase::HeldMotion)) {
+        if (!isEffectAllowedAt(pos, InputPhase::HeldMotion, &currentHit)) {
             endDrag();
             return;
         }
@@ -1649,7 +2122,7 @@ void BaClickFxEffect::slotMouseChanged(const QPointF &pos, const QPointF &oldPos
             startDrag(pos);
         }
         m_autoTrailSession = false;
-        if (m_enableClick && isEffectAllowedAt(pos)) {
+        if (m_enableClick && isEffectAllowedAt(pos, InputPhase::Trigger, &currentHit)) {
             for (const auto button : {Qt::LeftButton, Qt::RightButton, Qt::MiddleButton}) {
                 if (transition.pressed.testFlag(button)) {
                     const auto serial = !m_trails.empty() && m_trails.back().firstSamplePending
@@ -1659,7 +2132,7 @@ void BaClickFxEffect::slotMouseChanged(const QPointF &pos, const QPointF &oldPos
             }
         }
         // 从非活动状态切换后启动帧循环；完整区域由 prePaintScreen() 申请。
-        effects->addRepaint(Rect(baclickfx::logicalPixelAt(pos), QSize(1, 1)));
+        requestInputRepaint(pos);
     }
 
     if (!transition.startsGesture() && pos != oldPos
@@ -1669,7 +2142,7 @@ void BaClickFxEffect::slotMouseChanged(const QPointF &pos, const QPointF &oldPos
             return;
         }
         const InputPhase phase = isDown ? InputPhase::HeldMotion : InputPhase::Trigger;
-        if (!isEffectAllowedAt(pos, phase)) {
+        if (!isEffectAllowedAt(pos, phase, &currentHit)) {
             // 结束而不是暂停会话，避免回到桌面时连接一条跨窗口的长线。
             if (m_dragging) {
                 endDrag();
@@ -1682,10 +2155,10 @@ void BaClickFxEffect::slotMouseChanged(const QPointF &pos, const QPointF &oldPos
             const QPointF start = !isEffectAllowedAt(oldPos, phase) ? pos : oldPos;
             startDrag(start);
             m_autoTrailSession = !isDown;
-            effects->addRepaint(Rect(baclickfx::logicalPixelAt(pos), QSize(1, 1)));
+            requestInputRepaint(pos);
         } else if (m_dragIdle && (trailEnabled() || m_enableDistanceEmitter)) {
             // KWin 6.6 从 mouseChanged 唤醒，不依赖 pointerMotion。
-            effects->addRepaint(Rect(baclickfx::logicalPixelAt(pos), QSize(1, 1)));
+            requestInputRepaint(pos);
         }
         if (!isDown) {
             m_autoTrailSession = true;
@@ -1695,7 +2168,8 @@ void BaClickFxEffect::slotMouseChanged(const QPointF &pos, const QPointF &oldPos
                                      : std::chrono::steady_clock::time_point{};
         m_motionEventsWork = true;
         ++m_inputEvents;
-        // 只记录输入活动；prepareScreen 每帧读取一次最新光标位置。
+        // KWin 6.6 也从这里记录路径，原生事件的重复坐标由队列合并。
+        queueTrailMotion(pos);
         if (logsFrames()) {
             m_inputCpuMsSinceLog += std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t0).count();

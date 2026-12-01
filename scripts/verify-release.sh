@@ -49,7 +49,7 @@ required_files=(
   assets/FX_TEX_Triangle_02_1.png assets/FX_TEX_Trail_03.png
   assets/FX_TEX_Grad_Ring3.png assets/FX_TEX_Circle_01.png
   shader/particle.vert shader/transfer.glsl
-  shader/additive.frag shader/alphablend_add.frag shader/background.frag
+  shader/additive.frag shader/alphablend_add.frag
   shader/bloom_downsample.frag shader/bloom_prefilter.frag
   shader/bloom_upsample.frag shader/composite.frag shader/dissolve.frag
   install-local.sh uninstall-local.sh test-nested.sh
@@ -95,8 +95,8 @@ if ! rg -q 'install\(DIRECTORY .*assets/' src/CMakeLists.txt; then
   echo "资源目录未加入安装规则" >&2
   failed=1
 fi
-if ! rg -q 'install\(DIRECTORY .*shader/' src/CMakeLists.txt; then
-  echo "Shader 目录未加入安装规则" >&2
+if ! rg -q 'ba_click_fx_add_shaders\(kwin4_effect_ba_click_fx\)' src/CMakeLists.txt; then
+  echo "着色器未加入插件构建目标" >&2
   failed=1
 fi
 if ! rg -q 'transfer\.glsl' shader/*.frag; then
@@ -145,9 +145,6 @@ if [[ -f "${build_dir}/cmake_install.cmake"
     kwin4_effect_ba_click_fx.so kwin_ba_click_fx_config.so
     Cylinder002.obj FX_TEX_Circle_01.png FX_TEX_Grad_Ring3.png
     FX_TEX_Trail_03.png FX_TEX_Triangle_02_1.png
-    particle.vert transfer.glsl additive.frag alphablend_add.frag
-    background.frag bloom_downsample.frag bloom_prefilter.frag
-    bloom_upsample.frag composite.frag dissolve.frag
     kwin_ba_click_fx_config.mo
   )
   for name in "${installed_names[@]}"; do
@@ -156,6 +153,32 @@ if [[ -f "${build_dir}/cmake_install.cmake"
       failed=1
     fi
   done
+  config_test="${build_dir}/bin/ba_click_fx_config_tests"
+  # Gettext ignores LANGUAGE under the C/POSIX locales, including C.UTF-8.
+  config_test_locale="$(locale -a | awk 'tolower($0) ~ /^[a-z]+_[a-z]+\.utf-?8$/ && !found {print; found=1}')"
+  if [[ -x "${config_test}" && -n "${config_test_locale}" ]]; then
+    config_module="$(find "${stage_dir}/root" -type f -name kwin_ba_click_fx_config.so -print -quit)"
+    if [[ -n "${config_module}" ]]; then
+      for language in zh_CN zh_TW; do
+        stale_catalog="${stage_dir}/old-data/locale/${language}/LC_MESSAGES"
+        mkdir -p "${stale_catalog}"
+        msgfmt -o "${stale_catalog}/kwin_ba_click_fx_config.mo" - <<'PO'
+msgid ""
+msgstr "Content-Type: text/plain; charset=UTF-8\n"
+
+msgid "Enable trail"
+msgstr "Legacy catalog"
+PO
+        if ! LC_ALL="${config_test_locale}" LANGUAGE="${language}" XDG_DATA_HOME="${stage_dir}/old-data" \
+            XDG_DATA_DIRS="${stage_dir}/old-data" BA_CLICK_FX_TEST_INSTALLED_KCM="${config_module}" \
+            dbus-run-session -- "${config_test}" installedTranslations; then
+          failed=1
+        fi
+      done
+    fi
+  elif [[ -x "${config_test}" ]]; then
+    echo "跳过并存翻译检查（需要一个非 C 的 UTF-8 locale）。"
+  fi
   if ! rg -q "KWin_VERSION:.*${KWin_VERSION:-}" "${build_dir}/CMakeCache.txt" 2>/dev/null; then
     : # KWin 版本变量未必写入缓存，精确版本由插件 diagnostics 验证。
   fi

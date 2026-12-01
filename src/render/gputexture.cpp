@@ -37,8 +37,13 @@ std::unique_ptr<GLTexture> createTexture(GLenum format, const QSize &size,
     GLint previousBinding = 0;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousBinding);
     glBindTexture(GL_TEXTURE_2D, texture);
-    glTexImage2D(GL_TEXTURE_2D, 0, format, size.width(), size.height(), 0,
-                 GL_RGBA, format == GL_RGBA16F ? GL_HALF_FLOAT : GL_UNSIGNED_BYTE, rgba);
+    GLenum type = GL_UNSIGNED_BYTE;
+    if (format == GL_RGBA16F) {
+        type = GL_HALF_FLOAT;
+    } else if (format == GL_RGB10_A2) {
+        type = GL_UNSIGNED_INT_2_10_10_10_REV;
+    }
+    glTexImage2D(GL_TEXTURE_2D, 0, format, size.width(), size.height(), 0, GL_RGBA, type, rgba);
     glBindTexture(GL_TEXTURE_2D, previousBinding);
     return std::make_unique<SizedTexture>(texture, format, size);
 }

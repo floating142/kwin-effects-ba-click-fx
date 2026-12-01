@@ -219,5 +219,32 @@ msgstr "診斷"
 msgid "Timing and scale"
 msgstr "速度與大小"
 
+msgid "Effect frame rate:"
+msgstr "特效幀率："
+
+msgid "Follow display"
+msgstr "跟隨螢幕"
+
+msgid "Custom"
+msgstr "自訂"
+
+msgid "Custom effect frame rate"
+msgstr "自訂特效幀率"
+
+msgid "Limits effect updates. KWin controls display refresh and vertical sync."
+msgstr "限制特效更新頻率。螢幕更新和垂直同步由 KWin 管理。"
+
+msgid "Prioritize desktop smoothness"
+msgstr "優先維持桌面流暢"
+
+msgid "May lower the effect frame rate, skip frames or briefly reuse the last frame to keep the desktop responsive."
+msgstr "算繪餘裕不足時可降低特效幀率、跳過算繪或短暫重用上一幀，以維持桌面回應。"
+
 msgid "Keep logging off during normal use. Enable it only when troubleshooting."
 msgstr "日常使用建議關閉日誌，僅在排查問題時啟用。"
+
+msgid "Skip desktop background sampling"
+msgstr "不讀取桌面背景"
+
+msgid "Use only particles to calculate bloom and reduce rendering work."
+msgstr "僅用粒子計算光暈，減少算繪開銷。"
