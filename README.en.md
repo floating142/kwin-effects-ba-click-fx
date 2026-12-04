@@ -123,7 +123,7 @@ By default, particles and glow blend with the desktop in linear light using the 
 
 Enable **Skip desktop background sampling** to calculate bloom from particles alone and overlay the effect as a transparent layer. On battery, a 30 FPS effect cap and turning off always-on trails can further reduce rendering work.
 
-**Prioritize desktop smoothness** is off by default. The effect renders at the selected update rate, which may affect video and window animations under load. With this option enabled, the effect can lower its update rate, briefly reuse its last frame, or skip drawing when the GPU is busy or a frame deadline is tight. Both settings continue to record pointer motion for the trail.
+**Prioritize desktop smoothness** is off by default. The effect renders at the selected update rate, which may affect video and window animations under load. With this option enabled, the effect can briefly reuse its last frame or skip the current draw when the GPU is busy or a frame deadline is tight. It lowers the update rate only after consecutive missed updates on the display under the pointer. Both settings continue to record pointer motion for the trail.
 
 With fullscreen suppression enabled, dragging into a fullscreen window stops emission and lets existing particles and trails fade. Leaving the window starts a new stroke at the current pointer position. To exclude an app, enable app exclusions under **Where to show** and use **Pick window…** to add it.
 

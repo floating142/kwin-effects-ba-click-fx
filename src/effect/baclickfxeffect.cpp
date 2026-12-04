@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 Q_LOGGING_CATEGORY(KWIN_BA_CLICK_FX, "kwin_effect_ba_click_fx", QtInfoMsg)
 
@@ -1377,10 +1378,14 @@ void BaClickFxEffect::prepareScreen(ScreenPrePaintData &data, std::chrono::nanos
         }
         budget->skipped = false;
         budget->holdSnapshot = false;
+        budget->animationUpdate = false;
     }
     // 光标所在输出驱动模拟和采样，混合刷新率屏幕的回调不会插入额外发射批次。
     const QPointF cursor = effects->cursorPos();
     LogicalOutput *driver = effects->screenAt(baclickfx::logicalPixelAt(cursor));
+    if (protectFrame) {
+        m_adaptiveRate.setDriver(driver ? driver : data.screen);
+    }
     if (now == std::chrono::nanoseconds::zero()) {
         now = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch());
@@ -1402,7 +1407,7 @@ void BaClickFxEffect::prepareScreen(ScreenPrePaintData &data, std::chrono::nanos
                     budget->cpuCosts[false].recent(beforeUpdate), gpuCost, false)) {
                 // Keep the last snapshot. A repaint caused solely by this animation
                 // does not need to erase the current overlay while waiting to update it.
-                m_adaptiveRate.congested(beforeUpdate);
+                m_adaptiveRate.recordUpdate(beforeUpdate, true);
                 m_frameClock.setLimit(animationFrameRate(driver));
                 const auto refresh = data.screen->refreshRate();
                 m_frameClock.deferUntil(now + nanoseconds(1'000'000'000'000LL / (refresh ? refresh : 60'000)));
@@ -1512,11 +1517,13 @@ void BaClickFxEffect::prepareScreen(ScreenPrePaintData &data, std::chrono::nanos
             const auto beforePaint = steady_clock::now();
             if (gpuBusy || !baclickfx::overlayFitsFrame(budget->deadline - beforePaint,
                     budget->cpuCosts[false].recent(beforePaint), gpuCost, false)) {
+                if (tick.accepted) {
+                    m_adaptiveRate.recordUpdate(beforePaint, true);
+                }
                 if (previous != m_snapshotOutputs.cend() && previous->canHold(beforePaint)) {
                     // Add no effect damage. A desktop repaint can still reuse
                     // the cached overlay in the smaller region it touches.
                     budget->holdSnapshot = true;
-                    m_adaptiveRate.congested(beforePaint);
                     return;
                 }
                 // Clear the previous overlay once. Application damage still
@@ -1527,6 +1534,9 @@ void BaClickFxEffect::prepareScreen(ScreenPrePaintData &data, std::chrono::nanos
                 recordSkippedOverlay(data.screen, gpuBusy, !snapshot.painted.isEmpty() && !snapshot.interrupted);
                 return;
             }
+        }
+        if (protectFrame) {
+            budget->animationUpdate = tick.accepted && !reuseBloom && m_blocksDirectScanout;
         }
         if (!reuseBloom) {
             const Region old = previous == m_snapshotOutputs.cend() ? Region{} : previous->painted;
@@ -1734,7 +1744,6 @@ void BaClickFxEffect::logFrameStats(GpuRendererCache::Entry &entry, const Render
 
 void BaClickFxEffect::recordSkippedOverlay(const LogicalOutput *screen, bool gpuBusy, bool wasVisible)
 {
-    m_adaptiveRate.congested(std::chrono::steady_clock::now());
     ++(gpuBusy ? m_skipGpuBusy : m_skipFrameBudget);
     const auto frame = m_frameBudgets.find(screen);
     if (frame != m_frameBudgets.end()) {
@@ -1785,8 +1794,12 @@ void BaClickFxEffect::paintOverlay(const RenderTarget &renderTarget, const Rende
     }
 
     auto *entry = m_gpu.existing();
+    const bool animationUpdate = protectFrame && std::exchange(frame->animationUpdate, false);
     const auto skipOverlay = [&](bool gpuBusy) {
         const auto now = steady_clock::now();
+        if (animationUpdate) {
+            m_adaptiveRate.recordUpdate(now, true);
+        }
         const bool hasSnapshot = hasBudget && snapshot != m_snapshotOutputs.end() && !snapshot->painted.isEmpty();
         const bool touchesOverlay = hasSnapshot && deviceRegion.intersects(
             viewport.mapToDeviceCoordinatesAligned(snapshot->painted));
@@ -1810,7 +1823,6 @@ void BaClickFxEffect::paintOverlay(const RenderTarget &renderTarget, const Rende
                         ++frame->draws;
                         ++m_overlayDraws;
                         snapshot->interrupted = false;
-                        m_adaptiveRate.congested(finished);
                         return;
                     }
                 }
@@ -1860,6 +1872,9 @@ void BaClickFxEffect::paintOverlay(const RenderTarget &renderTarget, const Rende
     const auto finished = steady_clock::now();
     const auto cpuCost = duration_cast<nanoseconds>(finished - beforeDraw);
     if (rendered) {
+        if (animationUpdate) {
+            m_adaptiveRate.recordUpdate(finished, false);
+        }
         if (m_protectDesktop) {
             entry->renderer.markOverlaySubmitted(hasBudget ? frame->deadline : steady_clock::time_point::max());
         }
@@ -2077,6 +2092,7 @@ void BaClickFxEffect::postPaintScreen()
     if (needsFrame) {
         scheduleAnimationRepaint();
     } else {
+        m_adaptiveRate.setDriver(nullptr);
         m_frameRepaintTimer.stop();
         m_frameClock.resetDeadline();
     }

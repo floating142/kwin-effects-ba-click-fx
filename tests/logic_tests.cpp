@@ -80,6 +80,7 @@ private Q_SLOTS:
     void frameSamplingFollowsScreenRefreshRate();
     void frameRateLimitPreservesElapsedTime();
     void adaptiveCadenceBacksOffAndRecovers();
+    void adaptiveCadenceIgnoresIsolatedMisses();
     void effectDrawsOnlyWhenFrameBudgetFits();
     void trailSamplesPreserveCornersAndAgeBetweenFrames();
     void coldClickAdvancesOnSecondFrame();
@@ -146,20 +147,23 @@ void LogicTests::adaptiveCadenceBacksOffAndRecovers()
     const auto start = baclickfx::AdaptiveOverlayRate::Clock::time_point{} + 1s;
     QCOMPARE(rate.limit(0, 144000), 0);
     QCOMPARE(rate.limit(60, 144000), 60);
-    rate.congested(start);
+    rate.recordUpdate(start, true);
+    rate.recordUpdate(start + 17ms, true);
+    QCOMPARE(rate.limit(60, 144000), 60);
+    rate.recordUpdate(start + 34ms, true);
     QCOMPARE(rate.limit(0, 144000), 118);
     QCOMPARE(rate.limit(60, 144000), 49);
-    rate.congested(start + 2ms);
+    rate.recordUpdate(start + 36ms, true);
     QCOMPARE(rate.limit(60, 144000), 49);
-    rate.congested(start + 35ms);
+    rate.recordUpdate(start + 69ms, true);
     QCOMPARE(rate.limit(60, 144000), 40);
-    rate.recover(start + 384ms);
+    rate.recover(start + 418ms);
     QCOMPARE(rate.limit(60, 144000), 40);
-    rate.recover(start + 385ms);
+    rate.recover(start + 419ms);
     QCOMPARE(rate.limit(60, 144000), 45);
-    rate.recover(start + 505ms);
-    rate.recover(start + 625ms);
-    rate.recover(start + 745ms);
+    rate.recover(start + 539ms);
+    rate.recover(start + 659ms);
+    rate.recover(start + 779ms);
     QCOMPARE(rate.limit(0, 144000), 0);
     QCOMPARE(rate.limit(60, 144000), 60);
 
@@ -172,6 +176,34 @@ void LogicTests::adaptiveCadenceBacksOffAndRecovers()
     clock.deferUntil(1040ms);
     QVERIFY(!clock.take(1, 1, 1025ms, 40).accepted);
     QCOMPARE(clock.take(1, 1, 1040ms, 40).elapsed, 40ms);
+}
+
+void LogicTests::adaptiveCadenceIgnoresIsolatedMisses()
+{
+    using namespace std::chrono_literals;
+    baclickfx::AdaptiveOverlayRate rate;
+    const auto start = baclickfx::AdaptiveOverlayRate::Clock::time_point{} + 1s;
+    int mainOutput = 0;
+    int otherOutput = 0;
+    rate.setDriver(&mainOutput);
+    rate.recordUpdate(start, true);
+    rate.recordUpdate(start + 17ms, true);
+    rate.recordUpdate(start + 34ms, false);
+    rate.recordUpdate(start + 51ms, true);
+    QCOMPARE(rate.limit(60, 144000), 60);
+
+    rate.recordUpdate(start + 68ms, true);
+    rate.setDriver(&otherOutput);
+    rate.recordUpdate(start + 85ms, true);
+    rate.recordUpdate(start + 102ms, true);
+    QCOMPARE(rate.limit(60, 165000), 60);
+
+    rate.recordUpdate(start + 400ms, true);
+    rate.recordUpdate(start + 406ms, true);
+    rate.recordUpdate(start + 412ms, true);
+    QCOMPARE(rate.limit(60, 165000), 60);
+    rate.recordUpdate(start + 434ms, true);
+    QCOMPARE(rate.limit(60, 165000), 49);
 }
 
 void LogicTests::effectDrawsOnlyWhenFrameBudgetFits()

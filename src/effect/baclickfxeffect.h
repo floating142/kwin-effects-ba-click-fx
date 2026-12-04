@@ -247,6 +247,7 @@ private:
         std::array<baclickfx::OverlayCostEstimate, 2> cpuCosts;
         bool skipped = false;
         bool holdSnapshot = false;
+        bool animationUpdate = false;
         std::uint64_t draws = 0;
         std::uint64_t budgetSkips = 0;
         std::uint64_t gpuBusySkips = 0;

@@ -41,18 +41,39 @@ inline bool overlayFitsFrame(std::chrono::nanoseconds remaining, std::chrono::na
     return remaining >= std::max({minimumCost, cpuCost, gpuCost}) + 750us;
 }
 
-/// Back off the animation cadence when frame budget or GPU queue checks report pressure.
+/// Back off the animation cadence when the driver output repeatedly misses updates.
 class AdaptiveOverlayRate
 {
 public:
     using Clock = std::chrono::steady_clock;
 
-    void congested(Clock::time_point now)
+    void setDriver(const void *driver)
+    {
+        if (driver != m_driver) {
+            m_driver = driver;
+            m_blockedUpdates = 0;
+        }
+    }
+
+    void recordUpdate(Clock::time_point now, bool blocked)
     {
         using namespace std::chrono_literals;
+        if (!blocked) {
+            m_blockedUpdates = 0;
+            return;
+        }
+        if (m_blockedUpdates == 0 || now - m_lastBlockedUpdate >= 250ms) {
+            m_firstBlockedUpdate = now;
+            m_blockedUpdates = 0;
+        }
+        m_lastBlockedUpdate = now;
+        m_blockedUpdates = std::min(m_blockedUpdates + 1, 3);
+        // A short burst of vblank retries should not change the animation cadence.
+        if (m_blockedUpdates < 3 || now - m_firstBlockedUpdate < 30ms) {
+            return;
+        }
         const bool newlyCongested = !m_lastPressure || now - *m_lastPressure >= 350ms;
         m_lastPressure = now;
-        // Several outputs can report the same GPU backlog in one refresh.
         if (newlyCongested || now - m_lastChange >= 35ms) {
             m_scale = std::max(180, m_scale * 82 / 100);
             m_lastChange = now;
@@ -82,6 +103,10 @@ public:
     }
 
 private:
+    const void *m_driver = nullptr;
+    int m_blockedUpdates = 0;
+    Clock::time_point m_firstBlockedUpdate{};
+    Clock::time_point m_lastBlockedUpdate{};
     int m_scale = 1000;
     Clock::time_point m_lastChange{};
     std::optional<Clock::time_point> m_lastPressure;
