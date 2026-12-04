@@ -119,7 +119,9 @@ reload_effect() {
   if [[ -z "${build_id}" || "${diagnostics}" != "event=diagnostics build=${build_id} kwin_version=\"${build_version}\" "* ]]; then
     ba_click_fx_message "当前会话的插件版本与构建产物不匹配。" \
       "The running effect does not match the newly built plugin." >&2
-    printf 'Expected build: %s, KWin: %s\n%s\n' "${build_id}" "${build_version}" "${diagnostics}" >&2
+    if (( REPAIR )); then
+      printf 'Expected build: %s, KWin: %s\n%s\n' "${build_id}" "${build_version}" "${diagnostics}" >&2
+    fi
     return 1
   fi
   ba_click_fx_message "特效已自动重载。若效果未出现，请注销并重新登录 Plasma。" \
