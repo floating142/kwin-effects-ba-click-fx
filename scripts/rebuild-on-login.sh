@@ -82,28 +82,42 @@ offer() {
 }
 
 run() {
-  local status=0 log_dir log
+  local status=0 check_output log_dir log message
   # If the user has uninstalled the effect, leave it uninstalled.
   ba_click_fx_installed_plugin "${build_dir}" >/dev/null || return 0
-  check >/dev/null || status=$?
+  check_output="$(check 2>&1)" || status=$?
   if (( status == 0 )); then
     return 0
-  elif (( status != 1 )); then
-    return "${status}"
   fi
 
-  log_dir="${XDG_STATE_HOME:-${HOME}/.local/state}/ba-click-fx"
+  log_dir="${XDG_CACHE_HOME:-${HOME}/.cache}/ba-click-fx/diagnostics"
   (umask 077; mkdir -p -- "${log_dir}")
   log="$(mktemp "${log_dir}/rebuild.XXXXXX.log")"
-  if ! bash "${source_dir}/install-local.sh" --repair >"${log}" 2>&1; then
-    printf 'Rebuild failed. Log: %s\n' "${log}" >&2
-    if command -v kdialog >/dev/null; then
-      kdialog --title 'BA Click FX' --error \
-        "自动重建失败 / Automatic rebuild failed.\n\nLog: ${log}" || true
-    fi
-    return 1
+  printf '%s\n' "${check_output}" >"${log}"
+  if (( status == 1 )); then
+    status=0
+    bash "${source_dir}/install-local.sh" --repair >>"${log}" 2>&1 || status=$?
   fi
-  printf 'Log: %s\n' "${log}"
+  if (( status == 0 )); then
+    rm -f -- "${log}"
+    return 0
+  fi
+  if (( status == BA_CLICK_FX_RELOAD_FAILED )); then
+    message="$(ba_click_fx_message "已安装，但重载失败。请注销并重新登录 Plasma。" \
+      "Installed, but the effect could not be reloaded. Log out and back in to Plasma.")"
+  else
+    message="$(ba_click_fx_message "自动重建失败。" "Automatic rebuild failed.")"
+  fi
+  printf -v message '%s\n\n%s\n%s' "${message}" "$(ba_click_fx_message "日志" "Log")" "${log}"
+  printf '%s\n' "${message}" >&2
+  if command -v kdialog >/dev/null &&
+      kdialog --title 'BA Click FX' \
+        --yes-label "$(ba_click_fx_message "查看日志" "View log")" \
+        --no-label "$(ba_click_fx_message "关闭" "Close")" \
+        --warningyesno "${message}"; then
+    kdialog --title 'BA Click FX' --textbox "${log}" 760 480 || true
+  fi
+  return "${status}"
 }
 
 if (( $# != 1 )); then

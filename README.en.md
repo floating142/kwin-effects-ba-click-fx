@@ -88,11 +88,13 @@ After an interactive system install, the installer offers to enable the Plasma l
 ./scripts/rebuild-on-login.sh --check
 ```
 
-This requires Qt 6's `qtplugininfo`, `flock`, `kdialog`, and Polkit (`pkexec`). Keep the checkout,
+This requires Qt 6's `qtplugininfo` and `qdbus`, `flock`, `kdialog`, and Polkit (`pkexec`). Keep the checkout,
 build directory, and KWin development files that match the installed version. At login the script
 checks the installed plugin's IID locally and builds only if it differs from the installed KWin
 version. It verifies the new plugin before asking for permission to install it. After installation,
-log out and back in. Logs are stored in `${XDG_STATE_HOME:-~/.local/state}/ba-click-fx/`.
+the script reloads the effect if enabled and verifies the running build. If the effect does not
+appear, log out and back in to Plasma. Failure logs are saved alongside diagnostic reports in
+`${XDG_CACHE_HOME:-~/.cache}/ba-click-fx/diagnostics/`. Use **View log** in the failure dialog to open the log.
 
 Run the script with `--run` to check and rebuild immediately, or use `--disable` to turn off the
 login check. This applies to system installs from source with their original build directory.

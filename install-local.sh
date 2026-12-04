@@ -57,7 +57,6 @@ if (( REPAIR )); then
   require_command flock
   require_command kdialog
   require_command pkexec
-  RELOAD=0
 else
   require_command strings
   if [[ "${MODE}" == system ]]; then
@@ -92,7 +91,7 @@ warn_abi_mismatch() {
 }
 
 reload_effect() {
-  local qdbus cmd was_loaded
+  local qdbus cmd loaded diagnostics
   for cmd in qdbus6 qdbus-qt6 qdbus; do
     if command -v "${cmd}" >/dev/null; then
       qdbus="${cmd}"
@@ -100,21 +99,31 @@ reload_effect() {
     fi
   done
   if [[ -z "${qdbus:-}" ]]; then
-    ba_click_fx_message "找不到 qdbus。请在系统设置中启用特效。" "qdbus is unavailable. Enable the effect in System Settings."
-    return 0
+    ba_click_fx_message "找不到 qdbus。" "qdbus is unavailable." >&2
+    return 1
   fi
 
-  was_loaded="$("${qdbus}" org.kde.KWin /Effects isEffectLoaded "${EFFECT_ID}" 2>/dev/null || true)"
-  # Recreating the effect can reuse the binary already mapped in KWin.
-  "${qdbus}" org.kde.KWin /Effects unloadEffect "${EFFECT_ID}" >/dev/null 2>&1 || true
-  if ! "${qdbus}" org.kde.KWin /Effects loadEffect "${EFFECT_ID}" 2>/dev/null | grep -q true; then
-    ba_click_fx_message "当前会话未加载特效。请重新登录 Plasma 后启用。" \
-      "The effect did not load. Log out and back in to Plasma, then enable it." >&2
-  elif [[ "${MODE}" == system && "${was_loaded}" == true ]]; then
-    ba_click_fx_message "请重新登录 Plasma，让 KWin 加载新版本。" "Log out and back in to Plasma to load the new version."
-  else
-    ba_click_fx_message "特效已加载。" "Effect loaded."
+  loaded="$("${qdbus}" org.kde.KWin /Effects isEffectLoaded "${EFFECT_ID}")" || return 1
+  if [[ "${loaded}" == true ]]; then
+    "${qdbus}" org.kde.KWin /Effects unloadEffect "${EFFECT_ID}" >/dev/null || return 1
   fi
+  "${qdbus}" org.kde.KWin /Effects loadEffect "${EFFECT_ID}" >/dev/null || return 1
+  loaded="$("${qdbus}" org.kde.KWin /Effects isEffectLoaded "${EFFECT_ID}")" || return 1
+  if [[ "${loaded}" != true ]]; then
+    ba_click_fx_message "当前 KWin 会话未加载特效。" "The current KWin session did not load the effect." >&2
+    return 1
+  fi
+
+  # KWin may reuse a mapped binary when an effect is unloaded and loaded again.
+  diagnostics="$("${qdbus}" org.kde.KWin /Effects debug "${EFFECT_ID}" diagnostics)" || return 1
+  if [[ -z "${build_id}" || "${diagnostics}" != "event=diagnostics build=${build_id} kwin_version=\"${build_version}\" "* ]]; then
+    ba_click_fx_message "当前会话的插件版本与构建产物不匹配。" \
+      "The running effect does not match the newly built plugin." >&2
+    printf 'Expected build: %s, KWin: %s\n%s\n' "${build_id}" "${build_version}" "${diagnostics}" >&2
+    return 1
+  fi
+  ba_click_fx_message "特效已自动重载。若效果未出现，请注销并重新登录 Plasma。" \
+    "The effect was reloaded. If it does not appear, log out and back in to Plasma."
 }
 
 PREFIX=/usr
@@ -163,11 +172,14 @@ fi
 PLUGIN_DIR="$(<"${BUILD_DIR}/plugin-install-dir.txt")"
 EFFECT_PATH="${PLUGIN_DIR}/kwin/effects/plugins/${EFFECT_ID}.so"
 CONFIG_PATH="${PLUGIN_DIR}/kwin/effects/configs/kwin_ba_click_fx_config.so"
+build_id=
+build_version=
 if [[ -s "${BUILD_DIR}/kwin-build-version.txt" ]]; then
   build_version="$(<"${BUILD_DIR}/kwin-build-version.txt")"
   build_id_pattern='BA Click FX build id: ([[:xdigit:]]+)'
   if [[ "${configure_output}" =~ ${build_id_pattern} ]]; then
-    printf 'KWin %s | Build ID %s\n' "${build_version}" "${BASH_REMATCH[1]}"
+    build_id="${BASH_REMATCH[1]}"
+    printf 'KWin %s | Build ID %s\n' "${build_version}" "${build_id}"
   else
     printf 'KWin %s\n' "${build_version}"
   fi
@@ -181,7 +193,7 @@ if (( REPAIR )); then
 fi
 
 ba_click_fx_message "==> 编译" "==> Build"
-cmake --build "${BUILD_DIR}" -j"${BUILD_JOBS}"
+cmake --build "${BUILD_DIR}" -j"${BUILD_JOBS}" || die "编译失败。" "Build failed."
 
 if (( REPAIR )); then
   built_version="$(ba_click_fx_plugin_version "${BUILD_DIR}/bin/${EFFECT_ID}.so")" ||
@@ -213,7 +225,7 @@ if (( REPAIR )); then
     :
   else
     status=$?
-    [[ "${status}" == 126 ]] || exit "${status}"
+    [[ "${status}" == 126 ]] || die "系统安装命令失败。" "The system installation command failed."
     ba_click_fx_message "安装已取消。" "Installation cancelled."
     exit 0
   fi
@@ -232,8 +244,18 @@ fi
 ba_click_fx_message "BA Click FX 安装完成。" "BA Click FX installed."
 
 if (( REPAIR )); then
-  kdialog --title 'BA Click FX' --msgbox "$(ba_click_fx_message \
-    "安装完成，请重新登录 Plasma。" "Installed. Log out and back in to Plasma.")" || true
+  if (( RELOAD )); then
+    enabled_status=0
+    kreadconfig6 --file kwinrc --group Plugins --key "${EFFECT_ID}Enabled" \
+      --type bool --default false || enabled_status=$?
+    case "${enabled_status}" in
+      0) message="$(reload_effect)" || exit "${BA_CLICK_FX_RELOAD_FAILED}" ;;
+      1) message="$(ba_click_fx_message "安装完成。可在系统设置的桌面特效中启用 BA Click FX。" \
+           "Installed. You can enable BA Click FX under Desktop Effects in System Settings.")" ;;
+      *) exit "${BA_CLICK_FX_RELOAD_FAILED}" ;;
+    esac
+    kdialog --title 'BA Click FX' --msgbox "${message}" || true
+  fi
   exit 0
 fi
 
@@ -242,8 +264,9 @@ if [[ "${MODE}" == user ]]; then
   printf '  export QT_PLUGIN_PATH="%s:${QT_PLUGIN_PATH:-}"\n' "${PLUGIN_DIR}"
 fi
 
-if (( RELOAD )); then
-  reload_effect
+if (( RELOAD )) && ! reload_effect; then
+  ba_click_fx_message "请注销并重新登录 Plasma，再在系统设置中启用特效。" \
+    "Log out and back in to Plasma, then enable the effect in System Settings." >&2
 fi
 
 if [[ "${MODE}" == system ]] && ! "${SRC_DIR}/scripts/rebuild-on-login.sh" --offer; then

@@ -2,6 +2,7 @@
 # Shared by the source installer, uninstaller and login check.
 
 BA_CLICK_FX_EFFECT_ID=kwin4_effect_ba_click_fx
+BA_CLICK_FX_RELOAD_FAILED=3
 
 ba_click_fx_message() {
   case "${LC_ALL:-${LC_MESSAGES:-${LANG:-C}}}" in

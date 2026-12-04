@@ -88,10 +88,11 @@ sudo apt-get install -y --no-install-recommends appstream ca-certificates cmake 
 ./scripts/rebuild-on-login.sh --check
 ```
 
-需要 Qt 6 的 `qtplugininfo`、`flock`、`kdialog` 和 Polkit（`pkexec`），也要保留源码、
-构建目录和与 KWin 匹配的开发包。每次登录只做本机检查；发现已安装插件的 IID
-与 KWin 版本不匹配时，用现有源码增量编译。构建并验证成功后会询问是否进行系统安装，
-完成后请注销并重新登录。日志在 `${XDG_STATE_HOME:-~/.local/state}/ba-click-fx/`。
+需要 Qt 6 的 `qtplugininfo` 和 `qdbus`、`flock`、`kdialog` 和 Polkit（`pkexec`），也要保留源码、
+构建目录和与 KWin 匹配的开发包。登录时若发现插件的 IID 与 KWin 版本不匹配，脚本会增量编译，
+验证后询问是否安装。安装后会自动重载已启用的特效并核对运行版本。若重载后特效仍未出现，
+请注销并重新登录 Plasma。失败日志与诊断报告保存在同一目录 `${XDG_CACHE_HOME:-~/.cache}/ba-click-fx/diagnostics/`。
+可在失败提示中点击 **查看日志**。
 
 可运行同一个脚本的 `--run` 立即检查并按需重建，或用 `--disable` 关闭自启动。
 此功能适用于保留源码和原构建目录的系统安装。由软件包管理的安装请通过对应的包管理器更新。
