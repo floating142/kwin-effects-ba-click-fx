@@ -48,6 +48,7 @@ private Q_SLOTS:
     void particleProgressMatchesPercentAge();
     void meshProfileLoadsObjAndUv();
     void frameStatsHaveStableFields();
+    void frameStatsPercentile95();
     void uvFrameTileUsesDiscreteAtlasFrames();
     void subColorClampsProgress();
     void trailStrokesPreservePathEndpoints();
@@ -951,6 +952,10 @@ void LogicTests::frameStatsHaveStableFields()
     stats.output = QStringLiteral("1920x1080@1.00");
     stats.outputId = QStringLiteral("screen-uuid");
     stats.outputCpuAvgMs = 0.2;
+    stats.outputFrameSamples = 3;
+    stats.outputGpuSamples = 2;
+    stats.outputCpuP95Ms = 0.31;
+    stats.outputGpuImportP95Ms = 0.12;
     const QString text = baclickfx::formatFrameStats(stats);
     QVERIFY(text.startsWith(QStringLiteral("event=frame_stats")));
     QVERIFY(text.contains(QStringLiteral("frames=3")));
@@ -958,7 +963,23 @@ void LogicTests::frameStatsHaveStableFields()
     QVERIFY(text.contains(QStringLiteral("output=\"1920x1080@1.00\"")));
     QVERIFY(text.contains(QStringLiteral("output_id=\"screen-uuid\"")));
     QVERIFY(text.contains(QStringLiteral("output_cpu_avg_ms=0.200")));
+    QVERIFY(text.contains(QStringLiteral("output_frame_samples=3 output_gpu_samples=2")));
+    QVERIFY(text.contains(QStringLiteral("output_cpu_p95_ms=0.310")));
+    QVERIFY(text.contains(QStringLiteral("output_gpu_import_p95_ms=0.120")));
+    QVERIFY(text.contains(QStringLiteral("output_gpu_bloom_p95_ms=-1.000")));
     QVERIFY(text.contains(QStringLiteral("skip_import=0")));
+}
+
+void LogicTests::frameStatsPercentile95()
+{
+    QCOMPARE(baclickfx::percentile95({}), -1.0);
+    std::array<double, 20> samples;
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        samples[i] = double(samples.size() - i);
+    }
+    QCOMPARE(baclickfx::percentile95(samples), 19.0);
+    std::array<double, 2> sparse{2.5, .5};
+    QCOMPARE(baclickfx::percentile95(sparse), 2.5);
 }
 
 void LogicTests::uvFrameTileUsesDiscreteAtlasFrames()

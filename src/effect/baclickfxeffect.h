@@ -197,6 +197,7 @@ private:
     QVector<baclickfx::ExcludedApplication> m_excludedApplications;
     // /proc 身份按 KWin 窗口 UUID 缓存，避免 Always Trail 的移动事件重复读文件。
     mutable QHash<QUuid, baclickfx::ProcessIdentity> m_processIdentityCache;
+    mutable QPointer<Window> m_lastLoggedInputWindow;
     // 首个已选按键按下时固化许可，直到全部已选按键松开。
     bool m_pressSuppressed = false;
 
@@ -326,11 +327,17 @@ private:
                        const Region &deviceRegion, const LogicalOutput *screen, double cpuMs);
     void resetFrameStats();
 
+    static constexpr int kFrameStatsBatchSize = 30;
     struct OutputFrameStats
     {
         QString mode;
         int frames = 0;
         int gpuSamples = 0;
+        std::array<double, kFrameStatsBatchSize> cpuMs{};
+        std::array<double, kFrameStatsBatchSize> gpuMs{};
+        std::array<double, kFrameStatsBatchSize> gpuImportMs{};
+        std::array<double, kFrameStatsBatchSize> gpuBloomMs{};
+        std::array<double, kFrameStatsBatchSize> gpuCompositeMs{};
         double cpuMsSum = 0.0;
         double cpuMaxMs = 0.0;
         double gpuImportMsSum = 0.0;

@@ -4,6 +4,7 @@
 
 #include <QString>
 #include <cstdint>
+#include <span>
 
 namespace baclickfx
 {
@@ -47,6 +48,13 @@ struct FrameStatsSummary
     QString outputId;
     double outputCpuAvgMs = -1.0;
     double outputCpuMaxMs = -1.0;
+    int outputFrameSamples = 0;
+    int outputGpuSamples = 0;
+    double outputCpuP95Ms = -1.0;
+    double outputGpuP95Ms = -1.0;
+    double outputGpuImportP95Ms = -1.0;
+    double outputGpuBloomP95Ms = -1.0;
+    double outputGpuCompositeP95Ms = -1.0;
     double outputGpuImportMs = -1.0;
     double outputGpuBloomMs = -1.0;
     double outputGpuCompositeMs = -1.0;
@@ -64,5 +72,6 @@ struct FrameStatsSummary
 };
 
 QString formatFrameStats(const FrameStatsSummary &stats);
+double percentile95(std::span<double> samples);
 
 } // namespace baclickfx

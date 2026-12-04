@@ -375,6 +375,7 @@ void BaClickFxEffect::loadConfig()
     m_excludedApplications = baclickfx::parseExcludedApplications(
         group.readEntry(def::kExcludedApplications, QByteArray()));
     m_processIdentityCache.clear();
+    m_lastLoggedInputWindow.clear();
 
     // GPU timer 只在帧统计及以上级别启用。
     m_gpu.configure(m_logLevel, logsFrames());
@@ -926,6 +927,7 @@ Window *BaClickFxEffect::inputWindowAt(const QPointF &pos) const
     // 因此直接使用 KWin 输入分发的 Window::hitTest()，以正确处理 Wayland
     // input region、子表面和窗口装饰。
     const QList<Window *> &stacking = Workspace::self()->stackingOrder();
+    Window *hit = nullptr;
     for (auto it = stacking.crbegin(); it != stacking.crend(); ++it) {
         Window *window = *it;
         if (!window || window->isDeleted()
@@ -937,21 +939,23 @@ Window *BaClickFxEffect::inputWindowAt(const QPointF &pos) const
             || !window->readyForPainting()) {
             continue;
         }
-        if (!window->hitTest(pos)) {
-            continue;
+        if (window->hitTest(pos)) {
+            hit = window;
+            break;
         }
-
-        if (logsVerbose()) {
+    }
+    if (logsVerbose() && m_lastLoggedInputWindow != hit) {
+        m_lastLoggedInputWindow = hit;
+        if (hit) {
             qCInfo(KWIN_BA_CLICK_FX)
                 << "input hit test" << pos
-                << "class" << window->resourceClass()
-                << "geometry" << window->frameGeometry()
-                << "type" << window->windowType()
-                << "layer" << window->layer();
+                << "class" << hit->resourceClass()
+                << "geometry" << hit->frameGeometry()
+                << "type" << hit->windowType()
+                << "layer" << hit->layer();
         }
-        return window;
     }
-    return nullptr;
+    return hit;
 }
 
 bool BaClickFxEffect::isWindowExcluded(const Window *window) const
@@ -1705,7 +1709,7 @@ void BaClickFxEffect::logFrameStats(GpuRendererCache::Entry &entry, const Render
     const auto outputId = GPURenderer::statsOutputId(screen, QPointF(renderRect.x(), renderRect.y()));
     OutputFrameStats &outputStats = m_outputFrameStats[outputId];
     outputStats.mode = outputLabel;
-    outputStats.frames++;
+    outputStats.cpuMs[outputStats.frames++] = cpuMs;
     outputStats.cpuMsSum += cpuMs;
     outputStats.cpuMaxMs = std::max(outputStats.cpuMaxMs, cpuMs);
     outputStats.devicePxSum += devicePx;
@@ -1747,7 +1751,11 @@ void BaClickFxEffect::logFrameStats(GpuRendererCache::Entry &entry, const Render
         sampleOutput.gpuImportMsSum += gpu.lastGpuImportMs();
         sampleOutput.gpuBloomMsSum += gpu.lastGpuBloomMs();
         sampleOutput.gpuCompositeMsSum += gpu.lastGpuCompositeMs();
-        sampleOutput.gpuSamples++;
+        const int sampleIndex = sampleOutput.gpuSamples++;
+        sampleOutput.gpuMs[sampleIndex] = gpuMs;
+        sampleOutput.gpuImportMs[sampleIndex] = gpu.lastGpuImportMs();
+        sampleOutput.gpuBloomMs[sampleIndex] = gpu.lastGpuBloomMs();
+        sampleOutput.gpuCompositeMs[sampleIndex] = gpu.lastGpuCompositeMs();
         entry.lastGpuSampleSerial = gpuSerial;
     }
     m_statFrameMsSum += frameMs;
@@ -1760,7 +1768,7 @@ void BaClickFxEffect::logFrameStats(GpuRendererCache::Entry &entry, const Render
     m_statBloomSourceRectsSum += bloomSourceRects;
 
     // 每 30 帧汇总一次，避免日志开销明显干扰合成线程。
-    if (m_statFrames < 30) {
+    if (m_statFrames < kFrameStatsBatchSize) {
         return;
     }
     const double n = double(m_statFrames);
@@ -1821,15 +1829,22 @@ void BaClickFxEffect::logFrameStats(GpuRendererCache::Entry &entry, const Render
         .skipTarget = m_skipTarget,
         .skipImport = m_skipImport,
     };
-    for (auto it = m_outputFrameStats.cbegin(); it != m_outputFrameStats.cend(); ++it) {
+    for (auto it = m_outputFrameStats.begin(); it != m_outputFrameStats.end(); ++it) {
         baclickfx::FrameStatsSummary summary = baseSummary;
-        const OutputFrameStats &output = it.value();
+        OutputFrameStats &output = it.value();
         const double outputN = output.frames > 0 ? double(output.frames) : 1.0;
         const double outputGpuN = output.gpuSamples > 0 ? double(output.gpuSamples) : 1.0;
         summary.output = output.mode;
         summary.outputId = it.key();
         summary.outputCpuAvgMs = output.frames > 0 ? output.cpuMsSum / outputN : -1.0;
         summary.outputCpuMaxMs = output.frames > 0 ? output.cpuMaxMs : -1.0;
+        summary.outputFrameSamples = output.frames;
+        summary.outputGpuSamples = output.gpuSamples;
+        summary.outputCpuP95Ms = baclickfx::percentile95(std::span{output.cpuMs}.first(output.frames));
+        summary.outputGpuP95Ms = baclickfx::percentile95(std::span{output.gpuMs}.first(output.gpuSamples));
+        summary.outputGpuImportP95Ms = baclickfx::percentile95(std::span{output.gpuImportMs}.first(output.gpuSamples));
+        summary.outputGpuBloomP95Ms = baclickfx::percentile95(std::span{output.gpuBloomMs}.first(output.gpuSamples));
+        summary.outputGpuCompositeP95Ms = baclickfx::percentile95(std::span{output.gpuCompositeMs}.first(output.gpuSamples));
         summary.outputGpuImportMs = output.gpuSamples > 0
             ? output.gpuImportMsSum / outputGpuN : -1.0;
         summary.outputGpuBloomMs = output.gpuSamples > 0

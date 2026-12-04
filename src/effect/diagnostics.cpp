@@ -2,8 +2,22 @@
 
 #include "diagnostics.h"
 
+#include <algorithm>
+
 namespace baclickfx
 {
+
+double percentile95(std::span<double> samples)
+{
+    if (samples.empty()) {
+        return -1.0;
+    }
+    // Nearest rank: ceil(0.95 * count), converted to a zero-based index.
+    const auto rank = samples.size() - samples.size() / 20 - 1;
+    const auto position = samples.begin() + std::ptrdiff_t(rank);
+    std::nth_element(samples.begin(), position, samples.end());
+    return *position;
+}
 
 QString formatFrameStats(const FrameStatsSummary &s)
 {
@@ -66,6 +80,15 @@ QString formatFrameStats(const FrameStatsSummary &s)
               .arg(s.outputId)
               .arg(s.outputCpuAvgMs, 0, 'f', 3)
               .arg(s.outputCpuMaxMs, 0, 'f', 3)
+        + QStringLiteral(" output_frame_samples=%1 output_gpu_samples=%2 output_cpu_p95_ms=%3"
+                         " output_gpu_p95_ms=%4 output_gpu_import_p95_ms=%5"
+                         " output_gpu_bloom_p95_ms=%6 output_gpu_composite_p95_ms=%7")
+              .arg(s.outputFrameSamples).arg(s.outputGpuSamples)
+              .arg(s.outputCpuP95Ms, 0, 'f', 3)
+              .arg(s.outputGpuP95Ms, 0, 'f', 3)
+              .arg(s.outputGpuImportP95Ms, 0, 'f', 3)
+              .arg(s.outputGpuBloomP95Ms, 0, 'f', 3)
+              .arg(s.outputGpuCompositeP95Ms, 0, 'f', 3)
         + QStringLiteral(" mouse_changed_events=%1 mouse_changed_motion=%2 "
                          "pointer_motion_events=%3 fallback_samples=%4 no_motion_samples=%5")
               .arg(s.mouseChangedEvents)
