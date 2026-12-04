@@ -164,6 +164,14 @@ BaClickFxEffectConfig::BaClickFxEffectConfig(QObject *parent, const KPluginMetaD
     for (int fps : {def::kFrameRateLimitDefault, 30, 60, 120, kCustomFrameRate}) {
         m_ui.frameRateLimitComboBox->setItemData(index++, fps);
     }
+    index = 0;
+    for (int fps : {def::kBatteryFrameRateLimitDefault, 60, 30}) {
+        m_ui.batteryFrameRateLimitComboBox->setItemData(index++, fps);
+    }
+    connect(m_ui.batteryFrameRateLimitComboBox, &QComboBox::currentIndexChanged, this, [this] {
+        markAsChanged();
+        sendPreview();
+    });
     m_ui.customFrameRateSpinBox->setRange(def::kFrameRateLimitMin, def::kFrameRateLimitMax);
     m_ui.customFrameRateSpinBox->hide();
     connect(m_ui.frameRateLimitComboBox, &QComboBox::currentIndexChanged, this, [this] {
@@ -178,7 +186,8 @@ BaClickFxEffectConfig::BaClickFxEffectConfig(QObject *parent, const KPluginMetaD
             sendPreview();
         }
     });
-    for (auto *checkBox : {m_ui.protectDesktopCheckBox, m_ui.skipBackgroundCheckBox}) {
+    for (auto *checkBox : {m_ui.protectDesktopCheckBox, m_ui.skipBackgroundCheckBox,
+                          m_ui.pauseAlwaysTrailOnBatteryCheckBox}) {
         connect(checkBox, &QCheckBox::toggled, this, [this] {
             markAsChanged();
             sendPreview();
@@ -662,6 +671,11 @@ void BaClickFxEffectConfig::load()
     m_ui.timeScaleSlider->setValue(
         int(conf.readEntry(def::kTimeScale, def::kTimeScaleDefault) * kSliderScale));
     setFrameRateLimit(conf.readEntry(def::kFrameRateLimit, def::kFrameRateLimitDefault));
+    const int batteryLimit = def::normalizedBatteryFrameRateLimit(
+        conf.readEntry(def::kBatteryFrameRateLimit, def::kBatteryFrameRateLimitDefault));
+    m_ui.batteryFrameRateLimitComboBox->setCurrentIndex(m_ui.batteryFrameRateLimitComboBox->findData(batteryLimit));
+    m_ui.pauseAlwaysTrailOnBatteryCheckBox->setChecked(
+        conf.readEntry(def::kPauseAlwaysTrailOnBattery, def::kPauseAlwaysTrailOnBatteryDefault));
     m_ui.protectDesktopCheckBox->setChecked(conf.readEntry(def::kProtectDesktop, def::kProtectDesktopDefault));
     m_ui.skipBackgroundCheckBox->setChecked(def::migratedSkipBackground(
         conf.readEntry(def::kSkipBackground, def::kSkipBackgroundDefault),
@@ -771,6 +785,8 @@ void BaClickFxEffectConfig::save()
 
     conf.writeEntry(def::kTimeScale, m_ui.timeScaleSlider->value() / double(kSliderScale));
     conf.writeEntry(def::kFrameRateLimit, selectedFrameRateLimit());
+    conf.writeEntry(def::kBatteryFrameRateLimit, m_ui.batteryFrameRateLimitComboBox->currentData().toInt());
+    conf.writeEntry(def::kPauseAlwaysTrailOnBattery, m_ui.pauseAlwaysTrailOnBatteryCheckBox->isChecked());
     conf.writeEntry(def::kProtectDesktop, m_ui.protectDesktopCheckBox->isChecked());
     conf.writeEntry(def::kSkipBackground, m_ui.skipBackgroundCheckBox->isChecked());
     conf.deleteEntry(def::kLegacyLinearBlending);
@@ -865,6 +881,10 @@ void BaClickFxEffectConfig::dispatchPreview()
     QJsonObject preview{{QStringLiteral("timeScale"),
                                m_ui.timeScaleSlider->value() / double(kSliderScale)},
                               {QStringLiteral("frameRateLimit"), selectedFrameRateLimit()},
+                              {QStringLiteral("batteryFrameRateLimit"),
+                               m_ui.batteryFrameRateLimitComboBox->currentData().toInt()},
+                              {QStringLiteral("pauseAlwaysTrailOnBattery"),
+                               m_ui.pauseAlwaysTrailOnBatteryCheckBox->isChecked()},
                               {QStringLiteral("protectDesktop"), m_ui.protectDesktopCheckBox->isChecked()},
                               {QStringLiteral("skipBackground"), m_ui.skipBackgroundCheckBox->isChecked()},
                               {QStringLiteral("globalScale"),
@@ -904,6 +924,10 @@ void BaClickFxEffectConfig::restorePersistedPreview()
     QJsonObject preview{
         {QStringLiteral("timeScale"), conf.readEntry(def::kTimeScale, def::kTimeScaleDefault)},
         {QStringLiteral("frameRateLimit"), conf.readEntry(def::kFrameRateLimit, def::kFrameRateLimitDefault)},
+        {QStringLiteral("batteryFrameRateLimit"),
+         conf.readEntry(def::kBatteryFrameRateLimit, def::kBatteryFrameRateLimitDefault)},
+        {QStringLiteral("pauseAlwaysTrailOnBattery"),
+         conf.readEntry(def::kPauseAlwaysTrailOnBattery, def::kPauseAlwaysTrailOnBatteryDefault)},
         {QStringLiteral("protectDesktop"), conf.readEntry(def::kProtectDesktop, def::kProtectDesktopDefault)},
         {QStringLiteral("skipBackground"), def::migratedSkipBackground(
             conf.readEntry(def::kSkipBackground, def::kSkipBackgroundDefault),
@@ -961,6 +985,9 @@ void BaClickFxEffectConfig::defaults()
 {
     m_ui.timeScaleSlider->setValue(int(def::kTimeScaleDefault * kSliderScale));
     setFrameRateLimit(def::kFrameRateLimitDefault);
+    m_ui.batteryFrameRateLimitComboBox->setCurrentIndex(
+        m_ui.batteryFrameRateLimitComboBox->findData(def::kBatteryFrameRateLimitDefault));
+    m_ui.pauseAlwaysTrailOnBatteryCheckBox->setChecked(def::kPauseAlwaysTrailOnBatteryDefault);
     m_ui.protectDesktopCheckBox->setChecked(def::kProtectDesktopDefault);
     m_ui.skipBackgroundCheckBox->setChecked(def::kSkipBackgroundDefault);
     m_ui.globalScaleSlider->setValue(int(def::kGlobalScaleDefault * kSliderScale));

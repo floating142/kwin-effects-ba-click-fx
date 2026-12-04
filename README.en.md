@@ -107,7 +107,7 @@ Click the settings button next to **BA Click FX** in **Desktop Effects**. Select
 | Tab | Controls |
 | --- | --- |
 | **Effects** | Click animations, trigger buttons, trail duration and width, always-on trails, and particles along the trail |
-| **Appearance** | Animation speed, effect frame rate, desktop smoothness protection, background sampling, overall size, and per-display scaling |
+| **Appearance** | Animation speed, effect frame rate, desktop smoothness protection, background sampling, battery settings, overall size, and per-display scaling |
 | **Where to show** | Desktop-only mode, fullscreen suppression, and app exclusions |
 | **Diagnostics** | Log level, repaint-region outlines, and reports |
 
@@ -121,7 +121,9 @@ The effect follows KWin's presentation cadence on the display under the pointer 
 
 By default, particles and glow blend with the desktop in linear light using the original material rules. The result uses the game's SDR range before conversion to the display gamut. On HDR displays the effect uses the display's SDR reference white, and existing HDR desktop details show through the particles. Blue light may appear paler over white windows.
 
-Enable **Skip desktop background sampling** to calculate bloom from particles alone and overlay the effect as a transparent layer. On battery, a 30 FPS effect cap and turning off always-on trails can further reduce rendering work.
+Under **Appearance → Battery power**, you can apply an extra cap of 60 or 30 FPS and pause always-on trails. Both options are independent and off by default. The lower of the battery and regular frame rate limits applies. With always-on trails paused, dragging with a trigger button continues to produce trails. Reconnecting AC restores the regular settings. The effect reads power status from UPower.
+
+Enable **Skip desktop background sampling** to calculate bloom from particles alone and overlay the effect as a transparent layer.
 
 **Prioritize desktop smoothness** is off by default. The effect renders at the selected update rate, which may affect video and window animations under load. With this option enabled, the effect can briefly reuse its last frame or skip the current draw when the GPU is busy or a frame deadline is tight. It lowers the update rate only after consecutive missed updates on the display under the pointer. Both settings continue to record pointer motion for the trail.
 

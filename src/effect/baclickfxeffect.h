@@ -24,6 +24,7 @@
 #include <QJsonObject>
 #include <QTimer>
 #include <QUuid>
+#include <QVariantMap>
 
 #include <array>
 #include <chrono>
@@ -63,6 +64,8 @@ private Q_SLOTS:
     void slotMouseChanged(const QPointF &pos, const QPointF &oldPos,
                           Qt::MouseButtons buttons, Qt::MouseButtons oldButtons,
                           Qt::KeyboardModifiers modifiers, Qt::KeyboardModifiers oldModifiers);
+    void powerPropertiesChanged(const QString &interface, const QVariantMap &changed,
+                                const QStringList &invalidated);
 
 private:
     /// 用统一的呈现时间戳推进模拟和申请重绘。
@@ -80,6 +83,11 @@ private:
     void loadConfig();
     void applyPreview(const QJsonObject &preview);
     void setTriggerButtons(int buttons);
+    void watchPowerSource();
+    void queryPowerSource();
+    void setOnBattery(bool onBattery);
+    void applyPowerSettings();
+    bool alwaysTrailEnabled() const;
     void setFrameRateLimit(int fps);
     void setProtectDesktop(bool enabled);
     void setTrailAppearance(double durationScale, double widthScale);
@@ -257,6 +265,11 @@ private:
     };
     QHash<const LogicalOutput *, OutputFrameBudget> m_frameBudgets;
     bool m_blocksDirectScanout = false;
+    bool m_onBattery = false;
+    bool m_pauseAlwaysTrailOnBattery = baclickfx::defaults::kPauseAlwaysTrailOnBatteryDefault;
+    std::uint64_t m_powerQueryGeneration = 0;
+    int m_configuredFrameRateLimit = baclickfx::defaults::kFrameRateLimitDefault;
+    int m_batteryFrameRateLimit = baclickfx::defaults::kBatteryFrameRateLimitDefault;
     int m_frameRateLimit = baclickfx::defaults::kFrameRateLimitDefault;
     bool m_protectDesktop = baclickfx::defaults::kProtectDesktopDefault;
     bool m_skipBackground = baclickfx::defaults::kSkipBackgroundDefault;

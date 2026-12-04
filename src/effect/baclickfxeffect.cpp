@@ -29,6 +29,11 @@
 #include <KConfigGroup>
 #include <KSharedConfig>
 
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
+#include <QDBusServiceWatcher>
 #include <QStandardPaths>
 #include <QVector2D>
 #include <QJsonDocument>
@@ -48,6 +53,10 @@ namespace
 
 constexpr auto kAutoTrailIdleTimeout = std::chrono::milliseconds(50);
 constexpr auto kMaxSnapshotHold = std::chrono::milliseconds(80);
+const QString kUPowerService = QStringLiteral("org.freedesktop.UPower");
+const QString kUPowerPath = QStringLiteral("/org/freedesktop/UPower");
+const QString kDBusProperties = QStringLiteral("org.freedesktop.DBus.Properties");
+const QString kOnBattery = QStringLiteral("OnBattery");
 
 std::chrono::steady_clock::time_point frameDeadline(const ScreenPrePaintData &data,
     std::chrono::nanoseconds viewTarget, std::chrono::steady_clock::time_point started)
@@ -222,6 +231,7 @@ BaClickFxEffect::BaClickFxEffect()
         }
     });
     loadConfig();
+    watchPowerSource();
     loadMeshes();
 
     connect(effects, &EffectsHandler::mouseChanged,
@@ -326,7 +336,12 @@ void BaClickFxEffect::loadConfig()
     m_logLevel = static_cast<def::LogLevel>(std::clamp(
         configuredLogLevel, int(def::LogLevel::Off), int(def::LogLevel::Verbose)));
     m_debugDamage = group.readEntry(def::kDebugDamage, def::kDebugDamageDefault);
-    setFrameRateLimit(group.readEntry(def::kFrameRateLimit, def::kFrameRateLimitDefault));
+    m_configuredFrameRateLimit = def::normalizedFrameRateLimit(
+        group.readEntry(def::kFrameRateLimit, def::kFrameRateLimitDefault));
+    m_batteryFrameRateLimit = def::normalizedBatteryFrameRateLimit(
+        group.readEntry(def::kBatteryFrameRateLimit, def::kBatteryFrameRateLimitDefault));
+    m_pauseAlwaysTrailOnBattery = group.readEntry(
+        def::kPauseAlwaysTrailOnBattery, def::kPauseAlwaysTrailOnBatteryDefault);
     setProtectDesktop(group.readEntry(def::kProtectDesktop, def::kProtectDesktopDefault));
     setSkipBackground(def::migratedSkipBackground(
         group.readEntry(def::kSkipBackground, def::kSkipBackgroundDefault),
@@ -345,6 +360,7 @@ void BaClickFxEffect::loadConfig()
 
     m_enableTrail = group.readEntry(def::kEnableTrail, def::kEnableTrailDefault);
     m_alwaysTrail = group.readEntry(def::kAlwaysTrail, def::kAlwaysTrailDefault);
+    applyPowerSettings();
     setTrailAppearance(group.readEntry(def::kTrailDurationScale, def::kTrailScaleInherit),
                        group.readEntry(def::kTrailWidthScale, def::kTrailScaleInherit));
     m_enableDistanceEmitter = m_enableTrail
@@ -557,16 +573,24 @@ QString BaClickFxEffect::debug(const QString &parameter) const
                   .arg(outputFrames.join(QLatin1Char(','))).arg(m_skipBackground).arg(!m_skipBackground)
                   .arg(m_protectDesktop)
             + QStringLiteral(" trail_duration_scale=%1 trail_width_scale=%2")
-                  .arg(m_trailAppearance.durationScale).arg(m_trailAppearance.widthScale);
+                  .arg(m_trailAppearance.durationScale).arg(m_trailAppearance.widthScale)
+            + QStringLiteral(" on_battery=%1 configured_frame_rate_limit=%2 battery_frame_rate_limit=%3 "
+                             "pause_always_trail_on_battery=%4 always_trail_effective=%5")
+                  .arg(m_onBattery).arg(m_configuredFrameRateLimit).arg(m_batteryFrameRateLimit)
+                  .arg(m_pauseAlwaysTrailOnBattery).arg(alwaysTrailEnabled());
     }
     return status;
 }
 
 void BaClickFxEffect::applyPreview(const QJsonObject &obj)
 {
-    if (obj.contains(QStringLiteral("frameRateLimit"))) {
-        setFrameRateLimit(obj.value(QStringLiteral("frameRateLimit")).toInt());
-    }
+    namespace def = baclickfx::defaults;
+    m_configuredFrameRateLimit = def::normalizedFrameRateLimit(
+        obj.value(QStringLiteral("frameRateLimit")).toInt(m_configuredFrameRateLimit));
+    m_batteryFrameRateLimit = def::normalizedBatteryFrameRateLimit(
+        obj.value(QStringLiteral("batteryFrameRateLimit")).toInt(m_batteryFrameRateLimit));
+    m_pauseAlwaysTrailOnBattery = obj.value(QStringLiteral("pauseAlwaysTrailOnBattery"))
+                                      .toBool(m_pauseAlwaysTrailOnBattery);
     setProtectDesktop(obj.value(QStringLiteral("protectDesktop")).toBool(m_protectDesktop));
     setSkipBackground(obj.value(QStringLiteral("skipBackground")).toBool(m_skipBackground));
     if (obj.contains(QStringLiteral("timeScale"))) {
@@ -609,6 +633,7 @@ void BaClickFxEffect::applyPreview(const QJsonObject &obj)
     if (obj.contains(QStringLiteral("alwaysTrail"))) {
         m_alwaysTrail = obj.value(QStringLiteral("alwaysTrail")).toBool();
     }
+    applyPowerSettings();
     setTrailAppearance(obj.value(QStringLiteral("trailDurationScale")).toDouble(m_trailAppearance.durationScale),
                        obj.value(QStringLiteral("trailWidthScale")).toDouble(m_trailAppearance.widthScale));
     if (obj.contains(QStringLiteral("enableDistanceEmitter"))) {
@@ -626,6 +651,87 @@ void BaClickFxEffect::applyPreview(const QJsonObject &obj)
         m_disableOnFullscreen = obj.value(QStringLiteral("disableOnFullscreen")).toBool();
     }
     refreshSubsystems(effects->cursorPos());
+}
+
+void BaClickFxEffect::watchPowerSource()
+{
+    auto bus = QDBusConnection::systemBus();
+    if (!bus.isConnected()) {
+        return;
+    }
+    bus.connect(kUPowerService, kUPowerPath, kDBusProperties, QStringLiteral("PropertiesChanged"),
+                this, SLOT(powerPropertiesChanged(QString,QVariantMap,QStringList)));
+    auto *watcher = new QDBusServiceWatcher(kUPowerService, bus, QDBusServiceWatcher::WatchForOwnerChange, this);
+    connect(watcher, &QDBusServiceWatcher::serviceOwnerChanged, this,
+            [this](const QString &, const QString &, const QString &newOwner) {
+                if (newOwner.isEmpty()) {
+                    ++m_powerQueryGeneration;
+                    setOnBattery(false);
+                } else {
+                    queryPowerSource();
+                }
+            });
+    queryPowerSource();
+}
+
+void BaClickFxEffect::queryPowerSource()
+{
+    auto request = QDBusMessage::createMethodCall(kUPowerService, kUPowerPath, kDBusProperties, QStringLiteral("Get"));
+    request << kUPowerService << kOnBattery;
+    const auto generation = ++m_powerQueryGeneration;
+    auto *watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(request), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, generation](QDBusPendingCallWatcher *call) {
+        if (generation == m_powerQueryGeneration) {
+            const QDBusPendingReply<QDBusVariant> reply = *call;
+            setOnBattery(!reply.isError() && reply.value().variant().toBool());
+        }
+        call->deleteLater();
+    });
+}
+
+void BaClickFxEffect::powerPropertiesChanged(const QString &interface, const QVariantMap &changed,
+                                            const QStringList &invalidated)
+{
+    if (interface != kUPowerService) {
+        return;
+    }
+    const auto value = changed.value(kOnBattery);
+    if (value.isValid()) {
+        // A newer notification takes precedence over a pending property read.
+        ++m_powerQueryGeneration;
+        setOnBattery(value.toBool());
+    } else if (invalidated.contains(kOnBattery)) {
+        queryPowerSource();
+    }
+}
+
+void BaClickFxEffect::setOnBattery(bool onBattery)
+{
+    if (m_onBattery == onBattery) {
+        return;
+    }
+    m_onBattery = onBattery;
+    applyPowerSettings();
+}
+
+bool BaClickFxEffect::alwaysTrailEnabled() const
+{
+    return m_alwaysTrail && !(m_onBattery && m_pauseAlwaysTrailOnBattery);
+}
+
+void BaClickFxEffect::applyPowerSettings()
+{
+    int fps = m_configuredFrameRateLimit;
+    if (m_onBattery && m_batteryFrameRateLimit > 0) {
+        fps = fps > 0 ? std::min(fps, m_batteryFrameRateLimit) : m_batteryFrameRateLimit;
+    }
+    setFrameRateLimit(fps);
+    if (m_onBattery && m_pauseAlwaysTrailOnBattery && m_autoTrailSession) {
+        endDrag();
+        if (needsAnimationFrame()) {
+            requestInputRepaint(effects->cursorPos());
+        }
+    }
 }
 
 void BaClickFxEffect::setFrameRateLimit(int fps)
@@ -1433,7 +1539,7 @@ void BaClickFxEffect::prepareScreen(ScreenPrePaintData &data, std::chrono::nanos
         // FX_Touch 粒子系统读取 unscaledDeltaTime，长帧按实际间隔追赶。
         const double trailElapsed = std::min(elapsed,
             double(baclickfx::unity::sourceMaximumAllowedTimestep));
-        if (m_autoTrailSession && !m_alwaysTrail
+        if (m_autoTrailSession && !alwaysTrailEnabled()
             && std::chrono::steady_clock::now() - m_lastAutoTrailMotion > kAutoTrailIdleTimeout) {
             endDrag();
         }
@@ -2153,7 +2259,7 @@ void BaClickFxEffect::slotMouseChanged(const QPointF &pos, const QPointF &oldPos
         if (suppressed) {
             return;
         }
-        if (m_alwaysTrail && trailEnabled() && m_dragging && !m_trails.empty()
+        if (alwaysTrailEnabled() && trailEnabled() && m_dragging && !m_trails.empty()
             && m_trails.back().appearance == m_trailAppearance) {
             // 全部触发键释放后继续复用同一会话，切回自动拖尾模式。静止期间保留会话，
             // 下一次移动继续同一笔划，不产生断点或新的 TrailSession。
@@ -2189,7 +2295,7 @@ void BaClickFxEffect::slotMouseChanged(const QPointF &pos, const QPointF &oldPos
     }
 
     if (!transition.startsGesture() && pos != oldPos
-        && (isDown || (m_alwaysTrail && trailEnabled()))) {
+        && (isDown || (alwaysTrailEnabled() && trailEnabled()))) {
         // 保留按下时的桌面/应用许可；全屏抑制对按住和悬停两种轨迹都实时生效。
         if (isDown && m_pressSuppressed) {
             return;

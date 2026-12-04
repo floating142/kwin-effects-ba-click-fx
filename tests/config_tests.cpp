@@ -68,6 +68,7 @@ private Q_SLOTS:
     void installedTranslations();
     void triggerButtonsSavePreviewCancelAndDefaults();
     void frameRatePresetsAndCustomPersist();
+    void batterySettingsPreviewAndPersist();
     void trailAppearanceSavesPreviewsAndRestores();
     void newDisplayKeepsDefaultScaleWhenSavingOtherSettings();
     void delayedOutputMetadataUsesUuidWhenEditingScale();
@@ -107,6 +108,56 @@ void ConfigTests::installedTranslations()
     QVERIFY(duration && width);
     QCOMPARE(duration->text(), traditional ? QStringLiteral("自訂拖尾持續時間") : QStringLiteral("自定义拖尾持续时间"));
     QCOMPARE(width->text(), traditional ? QStringLiteral("自訂拖尾寬度") : QStringLiteral("自定义拖尾宽度"));
+    const auto *battery = module->widget()->findChild<QGroupBox *>(QStringLiteral("batteryGroupBox"));
+    const auto *pause = module->widget()->findChild<QCheckBox *>(QStringLiteral("pauseAlwaysTrailOnBatteryCheckBox"));
+    QVERIFY(battery && pause);
+    QCOMPARE(battery->title(), traditional ? QStringLiteral("電池供電") : QStringLiteral("电池供电"));
+    QCOMPARE(pause->text(), traditional ? QStringLiteral("暫停「始終顯示拖尾」") : QStringLiteral("暂停「始终显示拖尾」"));
+}
+
+void ConfigTests::batterySettingsPreviewAndPersist()
+{
+    const KPluginMetaData metadata(QStringLiteral(BA_CLICK_FX_CONFIG_PLUGIN_PATH));
+    const auto createModule = [&] {
+        return std::unique_ptr<KCModule>(KPluginFactory::instantiatePlugin<KCModule>(metadata).plugin);
+    };
+    auto module = createModule();
+    QVERIFY(module);
+    module->load();
+    auto *limit = module->widget()->findChild<QComboBox *>(QStringLiteral("batteryFrameRateLimitComboBox"));
+    auto *pause = module->widget()->findChild<QCheckBox *>(QStringLiteral("pauseAlwaysTrailOnBatteryCheckBox"));
+    QVERIFY(limit && pause);
+    QCOMPARE(limit->currentData(), QVariant(0));
+    QVERIFY(!pause->isChecked());
+
+    const QString limitKey = QStringLiteral("batteryFrameRateLimit");
+    const QString pauseKey = QStringLiteral("pauseAlwaysTrailOnBattery");
+    limit->setCurrentIndex(limit->findData(60));
+    QTRY_COMPARE(m_effects.lastPreview.value(limitKey).toInt(-1), 60);
+    QVERIFY(!m_effects.lastPreview.value(pauseKey).toBool(true));
+    pause->setChecked(true);
+    limit->setCurrentIndex(limit->findData(30));
+    QTRY_COMPARE(m_effects.lastPreview.value(limitKey).toInt(-1), 30);
+    QVERIFY(m_effects.lastPreview.value(pauseKey).toBool());
+    module->save();
+    module.reset();
+
+    module = createModule();
+    QVERIFY(module);
+    module->load();
+    limit = module->widget()->findChild<QComboBox *>(QStringLiteral("batteryFrameRateLimitComboBox"));
+    pause = module->widget()->findChild<QCheckBox *>(QStringLiteral("pauseAlwaysTrailOnBatteryCheckBox"));
+    QVERIFY(limit && pause);
+    QCOMPARE(limit->currentData(), QVariant(30));
+    QVERIFY(pause->isChecked());
+    module->defaults();
+    QCOMPARE(limit->currentData(), QVariant(0));
+    QVERIFY(!pause->isChecked());
+    QTRY_COMPARE(m_effects.lastPreview.value(limitKey).toInt(-1), 0);
+    QVERIFY(!m_effects.lastPreview.value(pauseKey).toBool(true));
+    module.reset();
+    QTRY_COMPARE(m_effects.lastPreview.value(limitKey).toInt(-1), 30);
+    QVERIFY(m_effects.lastPreview.value(pauseKey).toBool());
 }
 
 void ConfigTests::trailAppearanceSavesPreviewsAndRestores()

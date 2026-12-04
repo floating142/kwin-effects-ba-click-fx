@@ -243,6 +243,24 @@ msgstr "特效幀率："
 msgid "Follow display"
 msgstr "跟隨螢幕"
 
+msgid "Battery power"
+msgstr "電池供電"
+
+msgid "Frame rate limit"
+msgstr "幀率上限"
+
+msgid "No extra limit"
+msgstr "跟隨一般設定"
+
+msgid "Cap the effect frame rate on battery power. A lower limit in the main settings still applies."
+msgstr "使用電池時限制特效幀率。如果一般幀率上限更低，就使用較低的上限。"
+
+msgid "Pause always-on trails"
+msgstr "暫停「始終顯示拖尾」"
+
+msgid "On battery power, show trails only while dragging with a selected trigger button."
+msgstr "使用電池時，只在按住所選觸發按鍵拖曳時顯示拖尾。"
+
 msgid "Custom"
 msgstr "自訂"
 

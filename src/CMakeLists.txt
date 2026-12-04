@@ -61,6 +61,7 @@ target_include_directories(kwin4_effect_ba_click_fx PRIVATE
 target_link_libraries(kwin4_effect_ba_click_fx PRIVATE
     KWin::kwin
     Qt6::Core
+    Qt6::DBus
     Qt6::Gui
     Qt6::OpenGL
     KF6::ConfigCore

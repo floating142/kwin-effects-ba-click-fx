@@ -167,7 +167,8 @@ KWin 的节奏运行。GPU 回归覆盖限帧间隙中的局部重绘和 Bloom �
 `output_frames` 按屏幕记录 `draws`、`budget`、`busy` 与 `visible`。`visible` 是跳过本帧时还要擦除
 上一帧可见特效的次数。连续记录两份报告，在闪烁期间比较这些计数的增量。
 `deferred` 是推迟生成新特效帧、保留上一帧快照的次数。`effective_frame_rate_limit` 是光标所在
-输出当前的动画更新上限（0 表示可跟随刷新率），`frame_rate_limit` 则记录用户设置。持续负载时
+输出当前的动画更新上限（0 表示可跟随刷新率），`frame_rate_limit` 包含电池上限，
+`configured_frame_rate_limit` 是普通帧率设置。持续负载时
 比较这两个值，解除负载后检查实际更新上限是否恢复。
 
 `import_mode=blit` 表示按需复制桌面像素以计算光晕和线性合成。检查普通输出、分数缩放、

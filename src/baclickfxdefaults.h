@@ -30,6 +30,8 @@ inline constexpr const char *kDebugDamage = "DebugDamage";
 /// 动画时间倍率的配置键。
 inline constexpr const char *kTimeScale = "TimeScale";
 inline constexpr const char *kFrameRateLimit = "FrameRateLimit";
+inline constexpr const char *kBatteryFrameRateLimit = "BatteryFrameRateLimit";
+inline constexpr const char *kPauseAlwaysTrailOnBattery = "PauseAlwaysTrailOnBattery";
 inline constexpr const char *kProtectDesktop = "ProtectDesktop";
 inline constexpr const char *kSkipBackground = "SkipBackground";
 inline constexpr const char *kLegacyLinearBlending = "LinearBlending";
@@ -91,6 +93,8 @@ inline constexpr LogLevel kLogLevelDefault = LogLevel::Off;
 inline constexpr bool kDebugDamageDefault = false;
 
 inline constexpr int kFrameRateLimitDefault = 0;
+inline constexpr int kBatteryFrameRateLimitDefault = 0;
+inline constexpr bool kPauseAlwaysTrailOnBatteryDefault = false;
 inline constexpr bool kProtectDesktopDefault = false;
 inline constexpr bool kSkipBackgroundDefault = false;
 
@@ -110,6 +114,11 @@ constexpr int normalizedFrameRateLimit(int fps)
     return fps < kFrameRateLimitMin ? kFrameRateLimitMin
         : fps > kFrameRateLimitMax ? kFrameRateLimitMax
         : fps;
+}
+
+constexpr int normalizedBatteryFrameRateLimit(int fps)
+{
+    return fps == 30 || fps == 60 ? fps : kBatteryFrameRateLimitDefault;
 }
 
 /// 默认动画时间倍率。
