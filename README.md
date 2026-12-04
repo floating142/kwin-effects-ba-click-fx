@@ -79,6 +79,9 @@ sudo apt-get install -y --no-install-recommends appstream ca-certificates cmake 
 
 安装脚本也支持 `--user`、`--no-reload` 和 `--help`。可用 `JOBS=4` 指定编译并行数。
 
+**启停 BA Click FX** 默认未绑定快捷键。安装后重新登录 Plasma，在系统设置的
+**快捷键** 中搜索 **BA Click FX** 并设置组合键，即可在当前会话启停整个特效。
+
 ### KWin 升级后自动重建（可选）
 
 交互式系统安装成功后，脚本会询问是否开启 Plasma 登录检查，默认不开启。已有自启动设置时会跳过询问。也可以手动开启：

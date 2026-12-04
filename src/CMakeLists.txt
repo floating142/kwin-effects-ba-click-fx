@@ -71,6 +71,7 @@ target_link_libraries(kwin4_effect_ba_click_fx PRIVATE
 
 install(TARGETS kwin4_effect_ba_click_fx
         DESTINATION ${KDE_INSTALL_PLUGINDIR}/kwin/effects/plugins)
+install(FILES org.kde.ba-click-fx.desktop DESTINATION ${KDE_INSTALL_DATADIR}/kglobalaccel)
 
 # 将配置阶段解析出的安装目录写入构建目录，供 install-local.sh 生成环境提示。
 # KDE_INSTALL_PLUGINDIR 不是缓存变量，安装脚本无法直接从 CMakeCache.txt 读取。

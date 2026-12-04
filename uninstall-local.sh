@@ -77,13 +77,15 @@ if [[ "${MODE}" == "system" ]]; then
 fi
 
 # 删除前先验证完整清单，避免异常清单导致部分卸载。
-while IFS= read -r installed; do
+while IFS= read -r installed || [[ -n "${installed}" ]]; do
   [[ -n "${installed}" ]] || continue
   case "${installed}" in
     "${PLUGIN_DIR}/kwin/effects/plugins/${EFFECT_ID}.so" | \
     "${PLUGIN_DIR}/kwin/effects/configs/${CONFIG_ID}.so" | \
+    "${DATA_DIR}/kglobalaccel/org.kde.ba-click-fx.desktop" | \
     "${ASSET_ROOT}/"* | \
-    */share/locale/zh_CN/LC_MESSAGES/kwin_ba_click_fx_config.mo) ;;
+    */share/locale/zh_CN/LC_MESSAGES/kwin_ba_click_fx_config.mo | \
+    */share/locale/zh_TW/LC_MESSAGES/kwin_ba_click_fx_config.mo) ;;
     *)
       echo "安装清单包含非预期路径，已停止：${installed}" >&2
       exit 1
@@ -91,7 +93,7 @@ while IFS= read -r installed; do
   esac
 done < "${MANIFEST}"
 
-while IFS= read -r installed; do
+while IFS= read -r installed || [[ -n "${installed}" ]]; do
   [[ -n "${installed}" ]] || continue
   if [[ "${MODE}" == "system" ]]; then
     sudo cmake -E rm -f "${installed}"

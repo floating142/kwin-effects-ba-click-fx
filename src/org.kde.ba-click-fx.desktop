@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=BA Click FX
+Icon=preferences-desktop-effects
+StartupNotify=false
+X-KDE-GlobalShortcutType=Service
+Actions=ToggleEffect;
+
+[Desktop Action ToggleEffect]
+Name=Toggle BA Click FX
+Name[zh_CN]=启停 BA Click FX
+Name[zh_TW]=啟停 BA Click FX
+Exec=dbus-send --session --print-reply --dest=org.kde.KWin /Effects org.kde.kwin.Effects.toggleEffect string:kwin4_effect_ba_click_fx

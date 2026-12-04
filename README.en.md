@@ -79,6 +79,9 @@ sudo apt-get install -y --no-install-recommends appstream ca-certificates cmake 
 
 The installer also accepts `--user`, `--no-reload`, and `--help`. Set `JOBS=4` to choose the number of parallel build jobs.
 
+**Toggle BA Click FX** has no default key binding. After installing, log out and back in.
+Search for **BA Click FX** in the system **Shortcuts** settings to assign a shortcut that toggles the effect for the current session.
+
 ### Rebuild after a KWin upgrade (optional)
 
 After an interactive system install, the installer offers to enable the Plasma login check. It defaults to off and skips the prompt if an autostart entry already exists. To enable it manually:

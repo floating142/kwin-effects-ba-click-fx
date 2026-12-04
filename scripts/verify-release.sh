@@ -17,7 +17,7 @@ required_files=(
   po/zh_CN/kwin_ba_click_fx_config.po
   po/zh_TW/kwin_ba_click_fx_config.po
   src/metadata.json src/effect/baclickfxeffect.cpp src/effect/baclickfxeffect.h
-  src/kwinversionstamp.h.in
+  src/kwinversionstamp.h.in src/org.kde.ba-click-fx.desktop
   src/effect/kwincompat.cpp src/effect/kwincompat.h
   src/input/frameclock.h src/unity/trailpoints.h src/unity/emission.h src/unity/lineribbon.h src/unity/billboard.h
   tests/native/billboard_oracle.cpp
@@ -142,7 +142,7 @@ if [[ -f "${build_dir}/cmake_install.cmake"
   cp -a "${build_dir}" "${install_build_dir}"
   DESTDIR="${stage_dir}/root" cmake --install "${install_build_dir}" >/dev/null
   installed_names=(
-    kwin4_effect_ba_click_fx.so kwin_ba_click_fx_config.so
+    kwin4_effect_ba_click_fx.so kwin_ba_click_fx_config.so org.kde.ba-click-fx.desktop
     Cylinder002.obj FX_TEX_Circle_01.png FX_TEX_Grad_Ring3.png
     FX_TEX_Trail_03.png FX_TEX_Triangle_02_1.png
     kwin_ba_click_fx_config.mo
